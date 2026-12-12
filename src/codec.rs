@@ -1,15 +1,24 @@
-//! Lossless qlog JSON-SEQ <-> hexane columnar chunk encoder/decoder.
+//! Lossless qlog JSON-SEQ <-> hexane columnar chunk encoder/decoder (v2).
 //!
-//! High-frequency qlog events emitted by `noq-proto` (`PacketSent`, `PacketReceived`,
-//! `MetricsUpdated`, `TimerUpdated`, `PacketLost`) and their hot frames (`Stream`, `Ack`,
-//! `PathAck`, `Padding`, `Ping`, `MaxData`, `MaxStreamData`, `Crypto`, `Datagram`,
-//! `PathChallenge`, `PathResponse`) are decomposed into typed `hexane` streaming columns
-//! (delta + RLE + LEB128).
-//!
-//! Any rare event/frame variant or uncommon optional field falls back verbatim to a
-//! JSON string column, guaranteeing 100% lossless round-trip for every valid qlog event.
+//! Key compression techniques:
+//! - High-frequency `noq-proto` events (`PacketSent`, `PacketReceived`, `MetricsUpdated`,
+//!   `TimerUpdated`, `PacketLost`) and hot frames (`Stream`, `Ack`, `PathAck` with ECN,
+//!   `Padding`, `Ping`, `ImmediateAck`, `MaxData`, `MaxStreamData`, `Crypto`, `Datagram`,
+//!   `PathChallenge`, `PathResponse`) are stored in streaming `hexane` delta/RLE columns.
+//! - `TimerUpdated` `(timer_type_id, event_type, has_path_id)` tuples are interned into
+//!   a per-chunk dictionary and folded directly into the master `event_tag` stream, so
+//!   repeating packet+timer bursts collapse into tiny LZ77 matches under zstd.
+//! - `TimerUpdated.delta` uses per-`timer_type` XOR-with-previous so constant-period
+//!   timers (`keep_alive`, `idle_timeout`, `path_idle`, `ack`, etc.) become long runs of 0.
+//! - `PacketSent`/`PacketReceived` elide `tuple` whenever it matches `"p{path_id}"`,
+//!   dictionary-intern `scid`/`dcid`, and delta-encode `packet_number` per `path_id`
+//!   so interleaved multipath packets still produce `+1` deltas.
+//! - `Stream.offset` encodes the signed gap from `expected_next_offset[stream_id]`,
+//!   collapsing contiguous stream transfers to runs of `0` even when packet sizes vary.
+//! - Rare events/frames and uncommon optional fields fall back verbatim to JSON string
+//!   columns, guaranteeing 100% lossless round-trip for every valid qlog event.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use anyhow::{Context, Result, bail};
 use hexane::{DeltaDecoder, DeltaEncoder, Encoder};
@@ -24,36 +33,18 @@ use qlog::events::{
 use serde::{Deserialize, Serialize};
 
 /// Format version stored in every chunk envelope.
-pub const CHUNK_FORMAT_VERSION: u8 = 1;
+pub const CHUNK_FORMAT_VERSION: u8 = 2;
 
 /// ASCII Record Separator prefix used by qlog JSON-SEQ (RFC 7464).
 pub const JSON_SEQ_RS: u8 = 0x1e;
 
-#[repr(u64)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventKind {
-    PacketSent = 0,
-    PacketReceived = 1,
-    MetricsUpdated = 2,
-    TimerUpdated = 3,
-    PacketLost = 4,
-    FallbackRaw = 5,
-}
-
-impl TryFrom<u64> for EventKind {
-    type Error = anyhow::Error;
-    fn try_from(v: u64) -> Result<Self> {
-        match v {
-            0 => Ok(Self::PacketSent),
-            1 => Ok(Self::PacketReceived),
-            2 => Ok(Self::MetricsUpdated),
-            3 => Ok(Self::TimerUpdated),
-            4 => Ok(Self::PacketLost),
-            5 => Ok(Self::FallbackRaw),
-            other => bail!("unknown EventKind tag: {other}"),
-        }
-    }
-}
+const TAG_PACKET_SENT: u64 = 0;
+const TAG_PACKET_RECEIVED: u64 = 1;
+const TAG_METRICS_UPDATED: u64 = 2;
+const TAG_PACKET_LOST: u64 = 3;
+const TAG_FALLBACK_RAW: u64 = 4;
+/// Tags `>= TAG_TIMER_BASE` index into `EncodedChunk::timer_dict` (offset by `TAG_TIMER_BASE`).
+const TAG_TIMER_BASE: u64 = 5;
 
 #[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +60,10 @@ enum FrameKind {
     Datagram = 8,
     PathChallenge = 9,
     PathResponse = 10,
-    FallbackRaw = 11,
+    ImmediateAck = 11,
+    NewConnectionId = 12,
+    PathNewConnectionId = 13,
+    FallbackRaw = 14,
 }
 
 impl TryFrom<u64> for FrameKind {
@@ -87,10 +81,52 @@ impl TryFrom<u64> for FrameKind {
             8 => Ok(Self::Datagram),
             9 => Ok(Self::PathChallenge),
             10 => Ok(Self::PathResponse),
-            11 => Ok(Self::FallbackRaw),
+            11 => Ok(Self::ImmediateAck),
+            12 => Ok(Self::NewConnectionId),
+            13 => Ok(Self::PathNewConnectionId),
+            14 => Ok(Self::FallbackRaw),
             other => bail!("unknown FrameKind tag: {other}"),
         }
     }
+}
+
+/// Decodes a strictly lowercase even-length hex string into raw bytes so
+/// `encode_lower_hex` is guaranteed to round-trip identically.
+fn decode_lower_hex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.as_chunks::<2>().0 {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_wrapped_hex(s: &str, prefix: &str) -> Option<Vec<u8>> {
+    let inner = s.strip_prefix(prefix)?.strip_suffix(')')?;
+    decode_lower_hex(inner)
 }
 
 fn packet_type_to_u64(pt: &PacketType) -> u64 {
@@ -120,7 +156,7 @@ fn packet_type_from_u64(v: u64) -> Result<PacketType> {
     }
 }
 
-fn timer_event_to_u64(te: &TimerEventType) -> u64 {
+fn timer_event_to_u8(te: &TimerEventType) -> u8 {
     match te {
         TimerEventType::Set => 0,
         TimerEventType::Expired => 1,
@@ -129,7 +165,7 @@ fn timer_event_to_u64(te: &TimerEventType) -> u64 {
     }
 }
 
-fn timer_event_from_u64(v: u64) -> Result<TimerEventType> {
+fn timer_event_from_u8(v: u8) -> Result<TimerEventType> {
     match v {
         0 => Ok(TimerEventType::Set),
         1 => Ok(TimerEventType::Expired),
@@ -195,7 +231,6 @@ fn fits_i64(v: Option<u64>) -> bool {
     v.is_none_or(|n| n <= i64::MAX as u64)
 }
 
-/// Checks whether a `PacketHeader` only uses the standard hot fields we encode in columns.
 fn header_is_simple(h: &PacketHeader) -> bool {
     h.packet_type_bytes.is_none()
         && h.spin_bit.is_none()
@@ -259,21 +294,61 @@ fn unpack_boxed_raw_len(
     }
 }
 
+/// Dictionary entry for a distinct `TimerUpdated` shape packed into `event_tag`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct TimerTagDef {
+    timer_type: Option<String>,
+    event_type: u8,
+    has_path_id: bool,
+    has_delta: bool,
+    has_tuple: bool,
+}
+
+#[derive(Default)]
+struct StringInterner {
+    map: HashMap<String, u64>,
+    table: Vec<String>,
+}
+
+impl StringInterner {
+    fn intern(&mut self, s: &str) -> u64 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.table.len() as u64;
+        self.table.push(s.to_owned());
+        self.map.insert(s.to_owned(), id);
+        id
+    }
+
+    fn intern_opt(&mut self, s: Option<&str>) -> Option<u64> {
+        s.map(|v| self.intern(v))
+    }
+
+    fn into_table(self) -> Vec<String> {
+        self.table
+    }
+}
+
 /// Serialized columnar payload for one packet direction (sent or received).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PacketCols {
     count: u32,
     packet_type: Vec<u8>,
-    pn: Vec<u8>,
+    /// Per-`path_id` signed delta of `packet_number` (typically `+1` even on multipath).
+    pn_delta: Vec<u8>,
     path_id: Vec<u8>,
     header_length: Vec<u8>,
-    scid: Vec<u8>,
-    dcid: Vec<u8>,
+    /// Dictionary indices into `EncodedChunk::cid_dict`.
+    scid_id: Vec<u8>,
+    dcid_id: Vec<u8>,
+    /// `true` when `Event::tuple == Some(format!("p{path_id}"))` (omitted from `tuple_override`).
+    tuple_matches_path: Vec<u8>,
+    tuple_override: Vec<u8>,
     raw_present: Vec<u8>,
     raw_length: Vec<u8>,
     raw_payload_length: Vec<u8>,
     is_mtu_probe: Vec<u8>,
-    /// `None` means `frames: None`; `Some(n)` means `frames: Some(vec of len n)`.
     frame_count: Vec<u8>,
 }
 
@@ -284,14 +359,18 @@ struct FrameCols {
     kind: Vec<u8>,
     // Stream
     stream_id: Vec<u8>,
-    stream_offset: Vec<u8>,
+    /// Signed gap `offset - expected_next_offset[stream_id]` (0 for contiguous transfers!).
+    stream_offset_gap: Vec<u8>,
     stream_fin: Vec<u8>,
     stream_raw_present: Vec<u8>,
     stream_raw_len: Vec<u8>,
     stream_raw_payload_len: Vec<u8>,
-    // Ack & PathAck
+    // Ack & PathAck (with ECN)
     ack_path_id: Vec<u8>,
     ack_delay_bits: Vec<u8>,
+    ack_ect0: Vec<u8>,
+    ack_ect1: Vec<u8>,
+    ack_ce: Vec<u8>,
     ack_has_ranges: Vec<u8>,
     ack_range_count: Vec<u8>,
     ack_range_start: Vec<u8>,
@@ -313,9 +392,16 @@ struct FrameCols {
     dgram_raw_present: Vec<u8>,
     dgram_raw_len: Vec<u8>,
     dgram_raw_payload_len: Vec<u8>,
-    // PathChallenge / PathResponse
-    path_challenge_data: Vec<u8>,
-    path_response_data: Vec<u8>,
+    // PathChallenge / PathResponse (binary decoded from PATH_CHALLENGE(<hex>))
+    path_challenge_bytes: Vec<u8>,
+    path_response_bytes: Vec<u8>,
+    // NewConnectionId / PathNewConnectionId (binary decoded CID & reset token)
+    ncid_path_id: Vec<u8>,
+    ncid_seq: Vec<u8>,
+    ncid_retire_prior_to: Vec<u8>,
+    ncid_cid_len: Vec<u8>,
+    ncid_cid_bytes: Vec<u8>,
+    ncid_reset_token_bytes: Vec<u8>,
     // Rare frame fallback JSON
     fallback_json: Vec<u8>,
 }
@@ -323,6 +409,7 @@ struct FrameCols {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct MetricsCols {
     count: u32,
+    tuple_id: Vec<u8>,
     path_id: Vec<u8>,
     min_rtt_bits: Vec<u8>,
     smoothed_rtt_bits: Vec<u8>,
@@ -338,16 +425,19 @@ struct MetricsCols {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TimerCols {
-    count: u32,
+    /// Only emitted for timer events whose `TimerTagDef::has_path_id` is true.
     path_id: Vec<u8>,
-    timer_type: Vec<u8>,
-    event_type: Vec<u8>,
-    delta_bits: Vec<u8>,
+    /// Only emitted for timer events whose `TimerTagDef::has_delta` is true;
+    /// XORed with the previous delta for the same `timer_type`, so constant timers encode as 0.
+    delta_xor: Vec<u8>,
+    /// Only emitted for timer events whose `TimerTagDef::has_tuple` is true.
+    tuple_id: Vec<u8>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LostCols {
     count: u32,
+    tuple_id: Vec<u8>,
     packet_type: Vec<u8>,
     pn: Vec<u8>,
     length: Vec<u8>,
@@ -361,11 +451,13 @@ pub struct EncodedChunk {
     pub event_count: u32,
     pub start_time_us: i64,
     pub end_time_us: i64,
+    // Dictionaries
+    timer_dict: Vec<TimerTagDef>,
+    cid_dict: Vec<String>,
     // Master event stream
     time_us: Vec<u8>,
     time_exact_bits: Vec<u8>,
-    event_kind: Vec<u8>,
-    tuple_id: Vec<u8>,
+    event_tag: Vec<u8>,
     // Sub-tables
     sent: PacketCols,
     recv: PacketCols,
@@ -373,61 +465,143 @@ pub struct EncodedChunk {
     metrics: MetricsCols,
     timers: TimerCols,
     lost: LostCols,
-    fallback_raw_json: Vec<u8>,
+    pub fallback_raw_json: Vec<u8>,
+}
+
+impl EncodedChunk {
+    /// Returns `(column_name, hexane_bytes)` for every non-empty column in the chunk,
+    /// useful for profiling where bytes go.
+    pub fn column_sizes(&self) -> Vec<(&'static str, usize)> {
+        let mut v = vec![
+            ("time_us", self.time_us.len()),
+            ("time_exact_bits", self.time_exact_bits.len()),
+            ("event_tag", self.event_tag.len()),
+            ("sent.packet_type", self.sent.packet_type.len()),
+            ("sent.pn_delta", self.sent.pn_delta.len()),
+            ("sent.path_id", self.sent.path_id.len()),
+            ("sent.header_length", self.sent.header_length.len()),
+            ("sent.scid_id", self.sent.scid_id.len()),
+            ("sent.dcid_id", self.sent.dcid_id.len()),
+            ("sent.tuple_matches_path", self.sent.tuple_matches_path.len()),
+            ("sent.tuple_override", self.sent.tuple_override.len()),
+            ("sent.raw_length", self.sent.raw_length.len()),
+            ("sent.frame_count", self.sent.frame_count.len()),
+            ("recv.packet_type", self.recv.packet_type.len()),
+            ("recv.pn_delta", self.recv.pn_delta.len()),
+            ("recv.path_id", self.recv.path_id.len()),
+            ("recv.header_length", self.recv.header_length.len()),
+            ("recv.scid_id", self.recv.scid_id.len()),
+            ("recv.dcid_id", self.recv.dcid_id.len()),
+            ("recv.tuple_matches_path", self.recv.tuple_matches_path.len()),
+            ("recv.tuple_override", self.recv.tuple_override.len()),
+            ("recv.raw_length", self.recv.raw_length.len()),
+            ("recv.frame_count", self.recv.frame_count.len()),
+            ("frames.kind", self.frames.kind.len()),
+            ("frames.stream_id", self.frames.stream_id.len()),
+            ("frames.stream_offset_gap", self.frames.stream_offset_gap.len()),
+            ("frames.stream_fin", self.frames.stream_fin.len()),
+            ("frames.stream_raw_len", self.frames.stream_raw_len.len()),
+            ("frames.ack_path_id", self.frames.ack_path_id.len()),
+            ("frames.ack_delay_bits", self.frames.ack_delay_bits.len()),
+            ("frames.ack_ect0", self.frames.ack_ect0.len()),
+            ("frames.ack_ect1", self.frames.ack_ect1.len()),
+            ("frames.ack_ce", self.frames.ack_ce.len()),
+            ("frames.ack_range_start", self.frames.ack_range_start.len()),
+            ("frames.ack_range_len", self.frames.ack_range_len.len()),
+            ("frames.padding_raw_len", self.frames.padding_raw_len.len()),
+            ("frames.max_data_val", self.frames.max_data_val.len()),
+            ("frames.max_stream_val", self.frames.max_stream_val.len()),
+            ("frames.path_challenge_bytes", self.frames.path_challenge_bytes.len()),
+            ("frames.path_response_bytes", self.frames.path_response_bytes.len()),
+            ("frames.ncid_cid_bytes", self.frames.ncid_cid_bytes.len()),
+            ("frames.ncid_reset_token_bytes", self.frames.ncid_reset_token_bytes.len()),
+            ("frames.fallback_json", self.frames.fallback_json.len()),
+            ("metrics.path_id", self.metrics.path_id.len()),
+            ("metrics.min_rtt_bits", self.metrics.min_rtt_bits.len()),
+            ("metrics.smoothed_rtt_bits", self.metrics.smoothed_rtt_bits.len()),
+            ("metrics.latest_rtt_bits", self.metrics.latest_rtt_bits.len()),
+            ("metrics.rtt_variance_bits", self.metrics.rtt_variance_bits.len()),
+            ("metrics.cwnd", self.metrics.congestion_window.len()),
+            ("metrics.bytes_in_flight", self.metrics.bytes_in_flight.len()),
+            ("metrics.ssthresh", self.metrics.ssthresh.len()),
+            ("metrics.packets_in_flight", self.metrics.packets_in_flight.len()),
+            ("metrics.pacing_rate", self.metrics.pacing_rate.len()),
+            ("timers.path_id", self.timers.path_id.len()),
+            ("timers.delta_xor", self.timers.delta_xor.len()),
+            ("timers.tuple_id", self.timers.tuple_id.len()),
+            ("lost.pn", self.lost.pn.len()),
+            ("fallback_raw_json", self.fallback_raw_json.len()),
+        ];
+        v.retain(|(_, sz)| *sz > 0);
+        v
+    }
 }
 
 /// Streaming builder for a single packet direction's columns.
+#[derive(Default)]
 struct PacketColEnc {
     count: u32,
+    prev_pn_by_path: HashMap<Option<u64>, i64>,
     packet_type: Encoder<'static, u64>,
-    pn: DeltaEncoder<'static, Option<u64>>,
+    pn_delta: Encoder<'static, Option<i64>>,
     path_id: Encoder<'static, Option<u64>>,
     header_length: Encoder<'static, Option<u64>>,
-    scid: Encoder<'static, Option<String>>,
-    dcid: Encoder<'static, Option<String>>,
+    scid_id: Encoder<'static, Option<u64>>,
+    dcid_id: Encoder<'static, Option<u64>>,
+    tuple_matches_path: Encoder<'static, bool>,
+    tuple_override: Encoder<'static, Option<String>>,
     raw_present: Encoder<'static, bool>,
     raw_length: Encoder<'static, Option<u64>>,
     raw_payload_length: Encoder<'static, Option<u64>>,
-    /// 0 = None, 1 = Some(false), 2 = Some(true)
     is_mtu_probe: Encoder<'static, u64>,
     frame_count: Encoder<'static, Option<u64>>,
 }
 
-impl Default for PacketColEnc {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            packet_type: Default::default(),
-            pn: DeltaEncoder::new(),
-            path_id: Default::default(),
-            header_length: Default::default(),
-            scid: Default::default(),
-            dcid: Default::default(),
-            raw_present: Default::default(),
-            raw_length: Default::default(),
-            raw_payload_length: Default::default(),
-            is_mtu_probe: Default::default(),
-            frame_count: Default::default(),
-        }
-    }
-}
-
 impl PacketColEnc {
+    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         header: &PacketHeader,
+        tuple: Option<&str>,
         raw: &Option<RawInfo>,
         is_mtu_probe: Option<bool>,
         frames: Option<&[QuicFrame]>,
+        cid_interner: &mut StringInterner,
         frame_enc: &mut FrameColEnc,
     ) -> Result<()> {
         self.count += 1;
         self.packet_type.append(packet_type_to_u64(&header.packet_type));
-        self.pn.append(header.packet_number);
+
+        match header.packet_number {
+            None => self.pn_delta.append(None),
+            Some(pn) => {
+                let pn_i = pn as i64;
+                let prev = self.prev_pn_by_path.entry(header.path_id).or_insert(0);
+                let delta = pn_i - *prev;
+                *prev = pn_i;
+                self.pn_delta.append(Some(delta));
+            }
+        }
+
         self.path_id.append(header.path_id);
         self.header_length.append(header.length.map(u64::from));
-        self.scid.append_owned(header.scid.clone());
-        self.dcid.append_owned(header.dcid.clone());
+        self.scid_id
+            .append(cid_interner.intern_opt(header.scid.as_deref()));
+        self.dcid_id
+            .append(cid_interner.intern_opt(header.dcid.as_deref()));
+
+        let matches_default_tuple = match (header.path_id, tuple) {
+            (Some(pid), Some(t)) => {
+                t.strip_prefix('p')
+                    .and_then(|rest| rest.parse::<u64>().ok())
+                    == Some(pid)
+            }
+            _ => false,
+        };
+        self.tuple_matches_path.append(matches_default_tuple);
+        if !matches_default_tuple {
+            self.tuple_override.append_owned(tuple.map(str::to_owned));
+        }
 
         let (rl, rpl, rp) = pack_raw_len(raw);
         self.raw_present.append(rp);
@@ -453,16 +627,22 @@ impl PacketColEnc {
     }
 
     fn finish(self) -> PacketCols {
-        let mut scid = Vec::new();
-        self.scid.save_to_unless(&mut scid, None);
-        let mut dcid = Vec::new();
-        self.dcid.save_to_unless(&mut dcid, None);
+        let mut scid_id = Vec::new();
+        self.scid_id.save_to_unless(&mut scid_id, None);
+        let mut dcid_id = Vec::new();
+        self.dcid_id.save_to_unless(&mut dcid_id, None);
+        let mut tuple_matches_path = Vec::new();
+        self.tuple_matches_path
+            .save_to_unless(&mut tuple_matches_path, true);
+        let mut tuple_override = Vec::new();
+        self.tuple_override.save_to_unless(&mut tuple_override, None);
         let mut raw_present = Vec::new();
         self.raw_present.save_to_unless(&mut raw_present, false);
         let mut raw_length = Vec::new();
         self.raw_length.save_to_unless(&mut raw_length, None);
         let mut raw_payload_length = Vec::new();
-        self.raw_payload_length.save_to_unless(&mut raw_payload_length, None);
+        self.raw_payload_length
+            .save_to_unless(&mut raw_payload_length, None);
         let mut is_mtu_probe = Vec::new();
         self.is_mtu_probe.save_to_unless(&mut is_mtu_probe, 0);
         let mut path_id = Vec::new();
@@ -473,11 +653,13 @@ impl PacketColEnc {
         PacketCols {
             count: self.count,
             packet_type: self.packet_type.save(),
-            pn: self.pn.save(),
+            pn_delta: self.pn_delta.save(),
             path_id,
             header_length,
-            scid,
-            dcid,
+            scid_id,
+            dcid_id,
+            tuple_matches_path,
+            tuple_override,
             raw_present,
             raw_length,
             raw_payload_length,
@@ -489,11 +671,11 @@ impl PacketColEnc {
 
 struct FrameColEnc {
     count: u32,
+    expected_stream_offset: HashMap<u64, i64>,
     kind: Encoder<'static, u64>,
     // Stream
     stream_id: Encoder<'static, u64>,
-    stream_offset: DeltaEncoder<'static, Option<u64>>,
-    /// 0 = None, 1 = Some(false), 2 = Some(true)
+    stream_offset_gap: Encoder<'static, Option<i64>>,
     stream_fin: Encoder<'static, u64>,
     stream_raw_present: Encoder<'static, bool>,
     stream_raw_len: Encoder<'static, Option<u64>>,
@@ -501,6 +683,9 @@ struct FrameColEnc {
     // Ack & PathAck
     ack_path_id: Encoder<'static, u64>,
     ack_delay_bits: DeltaEncoder<'static, Option<u32>>,
+    ack_ect0: DeltaEncoder<'static, Option<u64>>,
+    ack_ect1: DeltaEncoder<'static, Option<u64>>,
+    ack_ce: DeltaEncoder<'static, Option<u64>>,
     ack_has_ranges: Encoder<'static, bool>,
     ack_range_count: Encoder<'static, u64>,
     ack_range_start: DeltaEncoder<'static, u64>,
@@ -522,9 +707,16 @@ struct FrameColEnc {
     dgram_raw_present: Encoder<'static, bool>,
     dgram_raw_len: Encoder<'static, Option<u64>>,
     dgram_raw_payload_len: Encoder<'static, Option<u64>>,
-    // PathChallenge / PathResponse
-    path_challenge_data: Encoder<'static, Option<String>>,
-    path_response_data: Encoder<'static, Option<String>>,
+    // PathChallenge / PathResponse (raw bytes)
+    path_challenge_bytes: Encoder<'static, Option<Vec<u8>>>,
+    path_response_bytes: Encoder<'static, Option<Vec<u8>>>,
+    // NewConnectionId / PathNewConnectionId
+    ncid_path_id: Encoder<'static, u64>,
+    ncid_seq: Encoder<'static, u64>,
+    ncid_retire_prior_to: Encoder<'static, u64>,
+    ncid_cid_len: Encoder<'static, Option<u64>>,
+    ncid_cid_bytes: Encoder<'static, Vec<u8>>,
+    ncid_reset_token_bytes: Encoder<'static, Option<Vec<u8>>>,
     // Fallback
     fallback_json: Encoder<'static, String>,
 }
@@ -533,15 +725,19 @@ impl Default for FrameColEnc {
     fn default() -> Self {
         Self {
             count: 0,
+            expected_stream_offset: HashMap::new(),
             kind: Default::default(),
             stream_id: Default::default(),
-            stream_offset: DeltaEncoder::new(),
+            stream_offset_gap: Default::default(),
             stream_fin: Default::default(),
             stream_raw_present: Default::default(),
             stream_raw_len: Default::default(),
             stream_raw_payload_len: Default::default(),
             ack_path_id: Default::default(),
             ack_delay_bits: DeltaEncoder::new(),
+            ack_ect0: DeltaEncoder::new(),
+            ack_ect1: DeltaEncoder::new(),
+            ack_ce: DeltaEncoder::new(),
             ack_has_ranges: Default::default(),
             ack_range_count: Default::default(),
             ack_range_start: DeltaEncoder::new(),
@@ -559,8 +755,14 @@ impl Default for FrameColEnc {
             dgram_raw_present: Default::default(),
             dgram_raw_len: Default::default(),
             dgram_raw_payload_len: Default::default(),
-            path_challenge_data: Default::default(),
-            path_response_data: Default::default(),
+            path_challenge_bytes: Default::default(),
+            path_response_bytes: Default::default(),
+            ncid_path_id: Default::default(),
+            ncid_seq: Default::default(),
+            ncid_retire_prior_to: Default::default(),
+            ncid_cid_len: Default::default(),
+            ncid_cid_bytes: Default::default(),
+            ncid_reset_token_bytes: Default::default(),
             fallback_json: Default::default(),
         }
     }
@@ -578,13 +780,23 @@ impl FrameColEnc {
             } if boxed_raw_is_simple(raw) && fits_i64(*offset) => {
                 self.kind.append(FrameKind::Stream as u64);
                 self.stream_id.append(*stream_id);
-                self.stream_offset.append(*offset);
+                let (rl, rpl, rp) = pack_boxed_raw_len(raw);
+                match offset {
+                    None => self.stream_offset_gap.append(None),
+                    Some(off) => {
+                        let off_i = *off as i64;
+                        let expected = self.expected_stream_offset.entry(*stream_id).or_insert(0);
+                        let gap = off_i - *expected;
+                        let advance = rpl.or(rl).unwrap_or(0) as i64;
+                        *expected = off_i.saturating_add(advance);
+                        self.stream_offset_gap.append(Some(gap));
+                    }
+                }
                 self.stream_fin.append(match fin {
                     None => 0,
                     Some(false) => 1,
                     Some(true) => 2,
                 });
-                let (rl, rpl, rp) = pack_boxed_raw_len(raw);
                 self.stream_raw_present.append(rp);
                 self.stream_raw_len.append(rl);
                 self.stream_raw_payload_len.append(rpl);
@@ -592,33 +804,45 @@ impl FrameColEnc {
             QuicFrame::Ack {
                 ack_delay,
                 acked_ranges,
-                ect1: None,
-                ect0: None,
-                ce: None,
+                ect1,
+                ect0,
+                ce,
                 raw: None,
-            } if acked_ranges
-                .as_deref()
-                .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64)) =>
+            } if fits_i64(*ect0)
+                && fits_i64(*ect1)
+                && fits_i64(*ce)
+                && acked_ranges
+                    .as_deref()
+                    .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64)) =>
             {
                 self.kind.append(FrameKind::Ack as u64);
                 self.ack_delay_bits.append(ack_delay.map(f32::to_bits));
+                self.ack_ect0.append(*ect0);
+                self.ack_ect1.append(*ect1);
+                self.ack_ce.append(*ce);
                 self.push_ack_ranges(acked_ranges.as_deref());
             }
             QuicFrame::PathAck {
                 path_id,
                 ack_delay,
                 acked_ranges,
-                ect1: None,
-                ect0: None,
-                ce: None,
+                ect1,
+                ect0,
+                ce,
                 raw: None,
-            } if acked_ranges
-                .as_deref()
-                .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64)) =>
+            } if fits_i64(*ect0)
+                && fits_i64(*ect1)
+                && fits_i64(*ce)
+                && acked_ranges
+                    .as_deref()
+                    .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64)) =>
             {
                 self.kind.append(FrameKind::PathAck as u64);
                 self.ack_path_id.append(*path_id);
                 self.ack_delay_bits.append(ack_delay.map(f32::to_bits));
+                self.ack_ect0.append(*ect0);
+                self.ack_ect1.append(*ect1);
+                self.ack_ce.append(*ce);
                 self.push_ack_ranges(acked_ranges.as_deref());
             }
             QuicFrame::Padding { raw } if boxed_raw_is_simple(raw) => {
@@ -630,6 +854,9 @@ impl FrameColEnc {
             }
             QuicFrame::Ping { raw: None } => {
                 self.kind.append(FrameKind::Ping as u64);
+            }
+            QuicFrame::ImmediateAck { raw: None } => {
+                self.kind.append(FrameKind::ImmediateAck as u64);
             }
             QuicFrame::MaxData { maximum, raw: None } if *maximum <= i64::MAX as u64 => {
                 self.kind.append(FrameKind::MaxData as u64);
@@ -661,13 +888,79 @@ impl FrameColEnc {
                 self.dgram_raw_len.append(rl);
                 self.dgram_raw_payload_len.append(rpl);
             }
-            QuicFrame::PathChallenge { data, raw: None } => {
+            QuicFrame::PathChallenge { data, raw: None }
+                if data
+                    .as_deref()
+                    .is_none_or(|s| decode_wrapped_hex(s, "PATH_CHALLENGE(").is_some()) =>
+            {
                 self.kind.append(FrameKind::PathChallenge as u64);
-                self.path_challenge_data.append_owned(data.clone());
+                let decoded = data
+                    .as_deref()
+                    .and_then(|s| decode_wrapped_hex(s, "PATH_CHALLENGE("));
+                self.path_challenge_bytes.append_owned(decoded);
             }
-            QuicFrame::PathResponse { data, raw: None } => {
+            QuicFrame::PathResponse { data, raw: None }
+                if data
+                    .as_deref()
+                    .is_none_or(|s| decode_wrapped_hex(s, "PATH_RESPONSE(").is_some()) =>
+            {
                 self.kind.append(FrameKind::PathResponse as u64);
-                self.path_response_data.append_owned(data.clone());
+                let decoded = data
+                    .as_deref()
+                    .and_then(|s| decode_wrapped_hex(s, "PATH_RESPONSE("));
+                self.path_response_bytes.append_owned(decoded);
+            }
+            QuicFrame::NewConnectionId {
+                sequence_number,
+                retire_prior_to,
+                connection_id_length,
+                connection_id,
+                stateless_reset_token,
+                raw: None,
+            } if decode_lower_hex(connection_id).is_some()
+                && stateless_reset_token
+                    .as_deref()
+                    .is_none_or(|s| decode_lower_hex(s).is_some()) =>
+            {
+                self.kind.append(FrameKind::NewConnectionId as u64);
+                self.ncid_seq.append(*sequence_number);
+                self.ncid_retire_prior_to.append(*retire_prior_to);
+                self.ncid_cid_len
+                    .append(connection_id_length.map(u64::from));
+                self.ncid_cid_bytes
+                    .append_owned(decode_lower_hex(connection_id).expect("checked"));
+                self.ncid_reset_token_bytes.append_owned(
+                    stateless_reset_token
+                        .as_deref()
+                        .map(|s| decode_lower_hex(s).expect("checked")),
+                );
+            }
+            QuicFrame::PathNewConnectionId {
+                path_id,
+                sequence_number,
+                retire_prior_to,
+                connection_id_length,
+                connection_id,
+                stateless_reset_token,
+                raw: None,
+            } if decode_lower_hex(connection_id).is_some()
+                && stateless_reset_token
+                    .as_deref()
+                    .is_none_or(|s| decode_lower_hex(s).is_some()) =>
+            {
+                self.kind.append(FrameKind::PathNewConnectionId as u64);
+                self.ncid_path_id.append(*path_id);
+                self.ncid_seq.append(*sequence_number);
+                self.ncid_retire_prior_to.append(*retire_prior_to);
+                self.ncid_cid_len
+                    .append(connection_id_length.map(u64::from));
+                self.ncid_cid_bytes
+                    .append_owned(decode_lower_hex(connection_id).expect("checked"));
+                self.ncid_reset_token_bytes.append_owned(
+                    stateless_reset_token
+                        .as_deref()
+                        .map(|s| decode_lower_hex(s).expect("checked")),
+                );
             }
             other => {
                 self.kind.append(FrameKind::FallbackRaw as u64);
@@ -696,7 +989,8 @@ impl FrameColEnc {
         let mut stream_fin = Vec::new();
         self.stream_fin.save_to_unless(&mut stream_fin, 0);
         let mut stream_raw_present = Vec::new();
-        self.stream_raw_present.save_to_unless(&mut stream_raw_present, false);
+        self.stream_raw_present
+            .save_to_unless(&mut stream_raw_present, false);
         let mut stream_raw_len = Vec::new();
         self.stream_raw_len.save_to_unless(&mut stream_raw_len, None);
         let mut stream_raw_payload_len = Vec::new();
@@ -704,11 +998,18 @@ impl FrameColEnc {
             .save_to_unless(&mut stream_raw_payload_len, None);
         let mut ack_delay_bits = Vec::new();
         self.ack_delay_bits.save_to_unless(&mut ack_delay_bits, None);
+        let mut ack_ect0 = Vec::new();
+        self.ack_ect0.save_to_unless(&mut ack_ect0, None);
+        let mut ack_ect1 = Vec::new();
+        self.ack_ect1.save_to_unless(&mut ack_ect1, None);
+        let mut ack_ce = Vec::new();
+        self.ack_ce.save_to_unless(&mut ack_ce, None);
         let mut padding_raw_present = Vec::new();
         self.padding_raw_present
             .save_to_unless(&mut padding_raw_present, false);
         let mut padding_raw_len = Vec::new();
-        self.padding_raw_len.save_to_unless(&mut padding_raw_len, None);
+        self.padding_raw_len
+            .save_to_unless(&mut padding_raw_len, None);
         let mut padding_raw_payload_len = Vec::new();
         self.padding_raw_payload_len
             .save_to_unless(&mut padding_raw_payload_len, None);
@@ -728,24 +1029,32 @@ impl FrameColEnc {
         let mut dgram_raw_payload_len = Vec::new();
         self.dgram_raw_payload_len
             .save_to_unless(&mut dgram_raw_payload_len, None);
-        let mut path_challenge_data = Vec::new();
-        self.path_challenge_data
-            .save_to_unless(&mut path_challenge_data, None);
-        let mut path_response_data = Vec::new();
-        self.path_response_data
-            .save_to_unless(&mut path_response_data, None);
+        let mut path_challenge_bytes = Vec::new();
+        self.path_challenge_bytes
+            .save_to_unless(&mut path_challenge_bytes, None);
+        let mut path_response_bytes = Vec::new();
+        self.path_response_bytes
+            .save_to_unless(&mut path_response_bytes, None);
+        let mut ncid_cid_len = Vec::new();
+        self.ncid_cid_len.save_to_unless(&mut ncid_cid_len, None);
+        let mut ncid_reset_token_bytes = Vec::new();
+        self.ncid_reset_token_bytes
+            .save_to_unless(&mut ncid_reset_token_bytes, None);
 
         FrameCols {
             count: self.count,
             kind: self.kind.save(),
             stream_id: self.stream_id.save(),
-            stream_offset: self.stream_offset.save(),
+            stream_offset_gap: self.stream_offset_gap.save(),
             stream_fin,
             stream_raw_present,
             stream_raw_len,
             stream_raw_payload_len,
             ack_path_id: self.ack_path_id.save(),
             ack_delay_bits,
+            ack_ect0,
+            ack_ect1,
+            ack_ce,
             ack_has_ranges: self.ack_has_ranges.save(),
             ack_range_count: self.ack_range_count.save(),
             ack_range_start: self.ack_range_start.save(),
@@ -763,8 +1072,14 @@ impl FrameColEnc {
             dgram_raw_present,
             dgram_raw_len,
             dgram_raw_payload_len,
-            path_challenge_data,
-            path_response_data,
+            path_challenge_bytes,
+            path_response_bytes,
+            ncid_path_id: self.ncid_path_id.save(),
+            ncid_seq: self.ncid_seq.save(),
+            ncid_retire_prior_to: self.ncid_retire_prior_to.save(),
+            ncid_cid_len,
+            ncid_cid_bytes: self.ncid_cid_bytes.save(),
+            ncid_reset_token_bytes,
             fallback_json: self.fallback_json.save(),
         }
     }
@@ -772,6 +1087,7 @@ impl FrameColEnc {
 
 struct MetricsColEnc {
     count: u32,
+    tuple_id: Encoder<'static, Option<String>>,
     path_id: Encoder<'static, Option<u64>>,
     min_rtt_bits: DeltaEncoder<'static, Option<u32>>,
     smoothed_rtt_bits: DeltaEncoder<'static, Option<u32>>,
@@ -789,6 +1105,7 @@ impl Default for MetricsColEnc {
     fn default() -> Self {
         Self {
             count: 0,
+            tuple_id: Default::default(),
             path_id: Default::default(),
             min_rtt_bits: DeltaEncoder::new(),
             smoothed_rtt_bits: DeltaEncoder::new(),
@@ -805,8 +1122,9 @@ impl Default for MetricsColEnc {
 }
 
 impl MetricsColEnc {
-    fn push(&mut self, m: &RecoveryMetricsUpdated) {
+    fn push(&mut self, m: &RecoveryMetricsUpdated, tuple: Option<&str>) {
         self.count += 1;
+        self.tuple_id.append_owned(tuple.map(str::to_owned));
         self.path_id.append(m.path_id);
         self.min_rtt_bits.append(m.min_rtt.map(f32::to_bits));
         self.smoothed_rtt_bits.append(m.smoothed_rtt.map(f32::to_bits));
@@ -821,6 +1139,8 @@ impl MetricsColEnc {
     }
 
     fn finish(self) -> MetricsCols {
+        let mut tuple_id = Vec::new();
+        self.tuple_id.save_to_unless(&mut tuple_id, None);
         let mut path_id = Vec::new();
         self.path_id.save_to_unless(&mut path_id, None);
         let mut min_rtt_bits = Vec::new();
@@ -829,7 +1149,8 @@ impl MetricsColEnc {
         self.smoothed_rtt_bits
             .save_to_unless(&mut smoothed_rtt_bits, None);
         let mut latest_rtt_bits = Vec::new();
-        self.latest_rtt_bits.save_to_unless(&mut latest_rtt_bits, None);
+        self.latest_rtt_bits
+            .save_to_unless(&mut latest_rtt_bits, None);
         let mut rtt_variance_bits = Vec::new();
         self.rtt_variance_bits
             .save_to_unless(&mut rtt_variance_bits, None);
@@ -839,7 +1160,8 @@ impl MetricsColEnc {
         self.congestion_window
             .save_to_unless(&mut congestion_window, None);
         let mut bytes_in_flight = Vec::new();
-        self.bytes_in_flight.save_to_unless(&mut bytes_in_flight, None);
+        self.bytes_in_flight
+            .save_to_unless(&mut bytes_in_flight, None);
         let mut ssthresh = Vec::new();
         self.ssthresh.save_to_unless(&mut ssthresh, None);
         let mut packets_in_flight = Vec::new();
@@ -850,6 +1172,7 @@ impl MetricsColEnc {
 
         MetricsCols {
             count: self.count,
+            tuple_id,
             path_id,
             min_rtt_bits,
             smoothed_rtt_bits,
@@ -867,43 +1190,70 @@ impl MetricsColEnc {
 
 #[derive(Default)]
 struct TimerColEnc {
-    count: u32,
-    path_id: Encoder<'static, Option<u64>>,
-    timer_type: Encoder<'static, Option<String>>,
-    event_type: Encoder<'static, u64>,
-    delta_bits: Encoder<'static, Option<u32>>,
+    dict_map: HashMap<TimerTagDef, u64>,
+    dict: Vec<TimerTagDef>,
+    /// Last seen `f32::to_bits()` per `timer_type` string, for XOR encoding.
+    prev_delta_by_type: HashMap<Option<String>, u32>,
+    path_id: Encoder<'static, u64>,
+    delta_xor: Encoder<'static, u32>,
+    tuple_id: Encoder<'static, String>,
 }
 
 impl TimerColEnc {
-    fn push(&mut self, t: &TimerUpdated) {
-        self.count += 1;
-        self.path_id.append(t.path_id);
-        self.timer_type
-            .append_owned(t.timer_type.as_ref().map(|tt| timer_type_to_str(tt).into_owned()));
-        self.event_type.append(timer_event_to_u64(&t.event_type));
-        self.delta_bits.append(t.delta.map(f32::to_bits));
+    /// Returns the master `event_tag` (`>= TAG_TIMER_BASE`) for this timer event.
+    fn push(&mut self, t: &TimerUpdated, tuple: Option<&str>) -> u64 {
+        let tt_str = t
+            .timer_type
+            .as_ref()
+            .map(|tt| timer_type_to_str(tt).into_owned());
+        let def = TimerTagDef {
+            timer_type: tt_str.clone(),
+            event_type: timer_event_to_u8(&t.event_type),
+            has_path_id: t.path_id.is_some(),
+            has_delta: t.delta.is_some(),
+            has_tuple: tuple.is_some(),
+        };
+        let idx = if let Some(&existing) = self.dict_map.get(&def) {
+            existing
+        } else {
+            let id = self.dict.len() as u64;
+            self.dict.push(def.clone());
+            self.dict_map.insert(def, id);
+            id
+        };
+
+        if let Some(pid) = t.path_id {
+            self.path_id.append(pid);
+        }
+        if let Some(d) = t.delta {
+            let bits = d.to_bits();
+            let prev = self.prev_delta_by_type.entry(tt_str).or_insert(0);
+            let x = bits ^ *prev;
+            *prev = bits;
+            self.delta_xor.append(x);
+        }
+        if let Some(tup) = tuple {
+            self.tuple_id.append_owned(tup.to_owned());
+        }
+
+        TAG_TIMER_BASE + idx
     }
 
-    fn finish(self) -> TimerCols {
-        let mut path_id = Vec::new();
-        self.path_id.save_to_unless(&mut path_id, None);
-        let mut timer_type = Vec::new();
-        self.timer_type.save_to_unless(&mut timer_type, None);
-        let mut delta_bits = Vec::new();
-        self.delta_bits.save_to_unless(&mut delta_bits, None);
-
-        TimerCols {
-            count: self.count,
-            path_id,
-            timer_type,
-            event_type: self.event_type.save(),
-            delta_bits,
-        }
+    fn finish(self) -> (Vec<TimerTagDef>, TimerCols) {
+        let mut delta_xor = Vec::new();
+        self.delta_xor.save_to_unless(&mut delta_xor, 0);
+        let cols = TimerCols {
+            path_id: self.path_id.save(),
+            delta_xor,
+            tuple_id: self.tuple_id.save(),
+        };
+        (self.dict, cols)
     }
 }
 
 struct LostColEnc {
     count: u32,
+    tuple_id: Encoder<'static, Option<String>>,
     packet_type: Encoder<'static, u64>,
     pn: DeltaEncoder<'static, Option<u64>>,
     length: Encoder<'static, Option<u64>>,
@@ -914,6 +1264,7 @@ impl Default for LostColEnc {
     fn default() -> Self {
         Self {
             count: 0,
+            tuple_id: Default::default(),
             packet_type: Default::default(),
             pn: DeltaEncoder::new(),
             length: Default::default(),
@@ -923,8 +1274,14 @@ impl Default for LostColEnc {
 }
 
 impl LostColEnc {
-    fn push(&mut self, h: &PacketHeader, trigger: Option<&PacketLostTrigger>) {
+    fn push(
+        &mut self,
+        h: &PacketHeader,
+        trigger: Option<&PacketLostTrigger>,
+        tuple: Option<&str>,
+    ) {
         self.count += 1;
+        self.tuple_id.append_owned(tuple.map(str::to_owned));
         self.packet_type.append(packet_type_to_u64(&h.packet_type));
         self.pn.append(h.packet_number);
         self.length.append(h.length.map(u64::from));
@@ -932,12 +1289,15 @@ impl LostColEnc {
     }
 
     fn finish(self) -> LostCols {
+        let mut tuple_id = Vec::new();
+        self.tuple_id.save_to_unless(&mut tuple_id, None);
         let mut length = Vec::new();
         self.length.save_to_unless(&mut length, None);
         let mut trigger = Vec::new();
         self.trigger.save_to_unless(&mut trigger, None);
         LostCols {
             count: self.count,
+            tuple_id,
             packet_type: self.packet_type.save(),
             pn: self.pn.save(),
             length,
@@ -953,8 +1313,8 @@ pub struct ChunkEncoder {
     end_time_us: i64,
     time_us: DeltaEncoder<'static, i64>,
     time_exact_bits: Encoder<'static, Option<u64>>,
-    event_kind: Encoder<'static, u64>,
-    tuple_id: Encoder<'static, Option<String>>,
+    event_tag: Encoder<'static, u64>,
+    cid_interner: StringInterner,
     sent: PacketColEnc,
     recv: PacketColEnc,
     frames: FrameColEnc,
@@ -978,8 +1338,8 @@ impl ChunkEncoder {
             end_time_us: 0,
             time_us: DeltaEncoder::new(),
             time_exact_bits: Default::default(),
-            event_kind: Default::default(),
-            tuple_id: Default::default(),
+            event_tag: Default::default(),
+            cid_interner: StringInterner::default(),
             sent: PacketColEnc::default(),
             recv: PacketColEnc::default(),
             frames: FrameColEnc::default(),
@@ -1003,14 +1363,11 @@ impl ChunkEncoder {
         match serde_json::from_str::<Event>(json) {
             Ok(ev) => self.push_event(&ev, Some(json)),
             Err(_) => {
-                // Unknown or future qlog event that `n0-qlog` couldn't deserialize:
-                // still preserve it verbatim so transcoding never drops data.
                 let val: serde_json::Value =
                     serde_json::from_str(json).context("invalid JSON in qlog event")?;
                 let time = val.get("time").and_then(|t| t.as_f64()).unwrap_or(0.0);
                 self.record_time(time);
-                self.event_kind.append(EventKind::FallbackRaw as u64);
-                self.tuple_id.append(None);
+                self.event_tag.append(TAG_FALLBACK_RAW);
                 self.fallback_raw_json.append_owned(json.to_owned());
                 self.event_count += 1;
                 Ok(())
@@ -1051,13 +1408,14 @@ impl ChunkEncoder {
                         && p.trigger.is_none()
                         && p.send_at_time.is_none() =>
                 {
-                    self.event_kind.append(EventKind::PacketSent as u64);
-                    self.tuple_id.append_owned(ev.tuple.clone());
+                    self.event_tag.append(TAG_PACKET_SENT);
                     self.sent.push(
                         &p.header,
+                        ev.tuple.as_deref(),
                         &p.raw,
                         p.is_mtu_probe_packet,
                         p.frames.as_deref(),
+                        &mut self.cid_interner,
                         &mut self.frames,
                     )?;
                     return Ok(());
@@ -1070,13 +1428,14 @@ impl ChunkEncoder {
                         && p.datagram_id.is_none()
                         && p.trigger.is_none() =>
                 {
-                    self.event_kind.append(EventKind::PacketReceived as u64);
-                    self.tuple_id.append_owned(ev.tuple.clone());
+                    self.event_tag.append(TAG_PACKET_RECEIVED);
                     self.recv.push(
                         &p.header,
+                        ev.tuple.as_deref(),
                         &p.raw,
                         None,
                         p.frames.as_deref(),
+                        &mut self.cid_interner,
                         &mut self.frames,
                     )?;
                     return Ok(());
@@ -1088,17 +1447,15 @@ impl ChunkEncoder {
                         && fits_i64(m.packets_in_flight)
                         && fits_i64(m.pacing_rate) =>
                 {
-                    self.event_kind.append(EventKind::MetricsUpdated as u64);
-                    self.tuple_id.append_owned(ev.tuple.clone());
-                    self.metrics.push(m);
+                    self.event_tag.append(TAG_METRICS_UPDATED);
+                    self.metrics.push(m, ev.tuple.as_deref());
                     return Ok(());
                 }
                 EventData::QuicTimerUpdated(t)
                     if t.timer_id.is_none() && t.packet_number_space.is_none() =>
                 {
-                    self.event_kind.append(EventKind::TimerUpdated as u64);
-                    self.tuple_id.append_owned(ev.tuple.clone());
-                    self.timers.push(t);
+                    let tag = self.timers.push(t, ev.tuple.as_deref());
+                    self.event_tag.append(tag);
                     return Ok(());
                 }
                 EventData::QuicPacketLost(l)
@@ -1112,19 +1469,15 @@ impl ChunkEncoder {
                         }) =>
                 {
                     let h = l.header.as_ref().expect("checked above");
-                    self.event_kind.append(EventKind::PacketLost as u64);
-                    self.tuple_id.append_owned(ev.tuple.clone());
-                    self.lost.push(h, l.trigger.as_ref());
+                    self.event_tag.append(TAG_PACKET_LOST);
+                    self.lost.push(h, l.trigger.as_ref(), ev.tuple.as_deref());
                     return Ok(());
                 }
                 _ => {}
             }
         }
 
-        // Lossless fallback for rare/complex events (ConnectionStarted, ParametersSet,
-        // TupleAssigned, or anything with ex_data / uncommon fields).
-        self.event_kind.append(EventKind::FallbackRaw as u64);
-        self.tuple_id.append(None);
+        self.event_tag.append(TAG_FALLBACK_RAW);
         let raw = match orig_json {
             Some(s) => s.to_owned(),
             None => serde_json::to_string(ev)?,
@@ -1136,23 +1489,23 @@ impl ChunkEncoder {
     pub fn finish(self) -> EncodedChunk {
         let mut time_exact_bits = Vec::new();
         self.time_exact_bits.save_to_unless(&mut time_exact_bits, None);
-        let mut tuple_id = Vec::new();
-        self.tuple_id.save_to_unless(&mut tuple_id, None);
+        let (timer_dict, timers) = self.timers.finish();
 
         EncodedChunk {
             version: CHUNK_FORMAT_VERSION,
             event_count: self.event_count,
             start_time_us: self.start_time_us,
             end_time_us: self.end_time_us,
+            timer_dict,
+            cid_dict: self.cid_interner.into_table(),
             time_us: self.time_us.save(),
             time_exact_bits,
-            event_kind: self.event_kind.save(),
-            tuple_id,
+            event_tag: self.event_tag.save(),
             sent: self.sent.finish(),
             recv: self.recv.finish(),
             frames: self.frames.finish(),
             metrics: self.metrics.finish(),
-            timers: self.timers.finish(),
+            timers,
             lost: self.lost.finish(),
             fallback_raw_json: self.fallback_raw_json.save(),
         }
@@ -1212,7 +1565,6 @@ pub fn deserialize_chunk(codec: ChunkCodec, data: &[u8]) -> Result<EncodedChunk>
     Ok(chunk)
 }
 
-/// Helper for decoding columns that may have been omitted via `save_to_unless`.
 fn next_or_default<T, I: Iterator<Item = T>>(iter: &mut Option<I>, default: T) -> T {
     match iter {
         Some(it) => it.next().unwrap_or(default),
@@ -1220,9 +1572,7 @@ fn next_or_default<T, I: Iterator<Item = T>>(iter: &mut Option<I>, default: T) -
     }
 }
 
-fn opt_rle_dec<'a, T: hexane::RleValue>(
-    bytes: &'a [u8],
-) -> Option<hexane::Decoder<'a, T>> {
+fn opt_rle_dec<'a, T: hexane::RleValue>(bytes: &'a [u8]) -> Option<hexane::Decoder<'a, T>> {
     if bytes.is_empty() {
         None
     } else {
@@ -1246,13 +1596,24 @@ fn opt_delta_dec<T: hexane::DeltaValue>(bytes: &[u8]) -> Option<DeltaDecoder<'_,
     }
 }
 
+struct DecodedPacketParts {
+    header: PacketHeader,
+    tuple: Option<String>,
+    raw: Option<RawInfo>,
+    is_mtu_probe: Option<bool>,
+    frames: Option<Vec<QuicFrame>>,
+}
+
 struct PacketColDec<'a> {
+    prev_pn_by_path: HashMap<Option<u64>, i64>,
     packet_type: hexane::Decoder<'a, u64>,
-    pn: DeltaDecoder<'a, Option<u64>>,
+    pn_delta: hexane::Decoder<'a, Option<i64>>,
     path_id: Option<hexane::Decoder<'a, Option<u64>>>,
     header_length: Option<hexane::Decoder<'a, Option<u64>>>,
-    scid: Option<hexane::Decoder<'a, Option<String>>>,
-    dcid: Option<hexane::Decoder<'a, Option<String>>>,
+    scid_id: Option<hexane::Decoder<'a, Option<u64>>>,
+    dcid_id: Option<hexane::Decoder<'a, Option<u64>>>,
+    tuple_matches_path: Option<hexane::Decoder<'a, bool>>,
+    tuple_override: Option<hexane::Decoder<'a, Option<String>>>,
     raw_present: Option<hexane::Decoder<'a, bool>>,
     raw_length: Option<hexane::Decoder<'a, Option<u64>>>,
     raw_payload_length: Option<hexane::Decoder<'a, Option<u64>>>,
@@ -1260,22 +1621,18 @@ struct PacketColDec<'a> {
     frame_count: hexane::Decoder<'a, Option<u64>>,
 }
 
-struct DecodedPacketParts {
-    header: PacketHeader,
-    raw: Option<RawInfo>,
-    is_mtu_probe: Option<bool>,
-    frames: Option<Vec<QuicFrame>>,
-}
-
 impl<'a> PacketColDec<'a> {
     fn new(c: &'a PacketCols) -> Self {
         Self {
+            prev_pn_by_path: HashMap::new(),
             packet_type: hexane::decoder::<u64>(&c.packet_type),
-            pn: DeltaDecoder::<Option<u64>>::new(&c.pn),
+            pn_delta: hexane::decoder::<Option<i64>>(&c.pn_delta),
             path_id: opt_rle_dec::<Option<u64>>(&c.path_id),
             header_length: opt_rle_dec::<Option<u64>>(&c.header_length),
-            scid: opt_rle_dec::<Option<String>>(&c.scid),
-            dcid: opt_rle_dec::<Option<String>>(&c.dcid),
+            scid_id: opt_rle_dec::<Option<u64>>(&c.scid_id),
+            dcid_id: opt_rle_dec::<Option<u64>>(&c.dcid_id),
+            tuple_matches_path: opt_bool_dec(&c.tuple_matches_path),
+            tuple_override: opt_rle_dec::<Option<String>>(&c.tuple_override),
             raw_present: opt_bool_dec(&c.raw_present),
             raw_length: opt_rle_dec::<Option<u64>>(&c.raw_length),
             raw_payload_length: opt_rle_dec::<Option<u64>>(&c.raw_payload_length),
@@ -1284,13 +1641,47 @@ impl<'a> PacketColDec<'a> {
         }
     }
 
-    fn next_parts(&mut self, frames_dec: &mut FrameColDec<'a>) -> Result<DecodedPacketParts> {
+    fn next_parts(
+        &mut self,
+        cid_dict: &[String],
+        frames_dec: &mut FrameColDec<'a>,
+    ) -> Result<DecodedPacketParts> {
         let pt = packet_type_from_u64(self.packet_type.next().context("missing packet_type")?)?;
-        let pn = self.pn.next().context("missing pn")?;
         let path_id = next_or_default(&mut self.path_id, None);
+        let pn = match self.pn_delta.next().context("missing pn_delta")? {
+            None => None,
+            Some(delta) => {
+                let prev = self.prev_pn_by_path.entry(path_id).or_insert(0);
+                let cur = *prev + delta;
+                *prev = cur;
+                Some(cur as u64)
+            }
+        };
         let length = next_or_default(&mut self.header_length, None).map(|v| v as u16);
-        let scid = next_or_default(&mut self.scid, None).map(str::to_owned);
-        let dcid = next_or_default(&mut self.dcid, None).map(str::to_owned);
+        let scid = match next_or_default(&mut self.scid_id, None) {
+            None => None,
+            Some(idx) => Some(
+                cid_dict
+                    .get(idx as usize)
+                    .context("scid_id out of bounds")?
+                    .clone(),
+            ),
+        };
+        let dcid = match next_or_default(&mut self.dcid_id, None) {
+            None => None,
+            Some(idx) => Some(
+                cid_dict
+                    .get(idx as usize)
+                    .context("dcid_id out of bounds")?
+                    .clone(),
+            ),
+        };
+        let tuple_matches = next_or_default(&mut self.tuple_matches_path, true);
+        let tuple = if tuple_matches {
+            path_id.map(|pid| format!("p{pid}"))
+        } else {
+            next_or_default(&mut self.tuple_override, None).map(str::to_owned)
+        };
         let raw_present = next_or_default(&mut self.raw_present, false);
         let raw_length = next_or_default(&mut self.raw_length, None);
         let raw_payload_length = next_or_default(&mut self.raw_payload_length, None);
@@ -1323,6 +1714,7 @@ impl<'a> PacketColDec<'a> {
         let raw = unpack_raw_len(raw_present, raw_length, raw_payload_length);
         Ok(DecodedPacketParts {
             header,
+            tuple,
             raw,
             is_mtu_probe,
             frames,
@@ -1331,15 +1723,19 @@ impl<'a> PacketColDec<'a> {
 }
 
 struct FrameColDec<'a> {
+    expected_stream_offset: HashMap<u64, i64>,
     kind: hexane::Decoder<'a, u64>,
     stream_id: hexane::Decoder<'a, u64>,
-    stream_offset: DeltaDecoder<'a, Option<u64>>,
+    stream_offset_gap: hexane::Decoder<'a, Option<i64>>,
     stream_fin: Option<hexane::Decoder<'a, u64>>,
     stream_raw_present: Option<hexane::Decoder<'a, bool>>,
     stream_raw_len: Option<hexane::Decoder<'a, Option<u64>>>,
     stream_raw_payload_len: Option<hexane::Decoder<'a, Option<u64>>>,
     ack_path_id: hexane::Decoder<'a, u64>,
     ack_delay_bits: Option<DeltaDecoder<'a, Option<u32>>>,
+    ack_ect0: Option<DeltaDecoder<'a, Option<u64>>>,
+    ack_ect1: Option<DeltaDecoder<'a, Option<u64>>>,
+    ack_ce: Option<DeltaDecoder<'a, Option<u64>>>,
     ack_has_ranges: hexane::Decoder<'a, bool>,
     ack_range_count: hexane::Decoder<'a, u64>,
     ack_range_start: DeltaDecoder<'a, u64>,
@@ -1357,23 +1753,33 @@ struct FrameColDec<'a> {
     dgram_raw_present: Option<hexane::Decoder<'a, bool>>,
     dgram_raw_len: Option<hexane::Decoder<'a, Option<u64>>>,
     dgram_raw_payload_len: Option<hexane::Decoder<'a, Option<u64>>>,
-    path_challenge_data: Option<hexane::Decoder<'a, Option<String>>>,
-    path_response_data: Option<hexane::Decoder<'a, Option<String>>>,
+    path_challenge_bytes: Option<hexane::Decoder<'a, Option<Vec<u8>>>>,
+    path_response_bytes: Option<hexane::Decoder<'a, Option<Vec<u8>>>>,
+    ncid_path_id: hexane::Decoder<'a, u64>,
+    ncid_seq: hexane::Decoder<'a, u64>,
+    ncid_retire_prior_to: hexane::Decoder<'a, u64>,
+    ncid_cid_len: Option<hexane::Decoder<'a, Option<u64>>>,
+    ncid_cid_bytes: hexane::Decoder<'a, Vec<u8>>,
+    ncid_reset_token_bytes: Option<hexane::Decoder<'a, Option<Vec<u8>>>>,
     fallback_json: hexane::Decoder<'a, String>,
 }
 
 impl<'a> FrameColDec<'a> {
     fn new(c: &'a FrameCols) -> Self {
         Self {
+            expected_stream_offset: HashMap::new(),
             kind: hexane::decoder::<u64>(&c.kind),
             stream_id: hexane::decoder::<u64>(&c.stream_id),
-            stream_offset: DeltaDecoder::<Option<u64>>::new(&c.stream_offset),
+            stream_offset_gap: hexane::decoder::<Option<i64>>(&c.stream_offset_gap),
             stream_fin: opt_rle_dec::<u64>(&c.stream_fin),
             stream_raw_present: opt_bool_dec(&c.stream_raw_present),
             stream_raw_len: opt_rle_dec::<Option<u64>>(&c.stream_raw_len),
             stream_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.stream_raw_payload_len),
             ack_path_id: hexane::decoder::<u64>(&c.ack_path_id),
             ack_delay_bits: opt_delta_dec::<Option<u32>>(&c.ack_delay_bits),
+            ack_ect0: opt_delta_dec::<Option<u64>>(&c.ack_ect0),
+            ack_ect1: opt_delta_dec::<Option<u64>>(&c.ack_ect1),
+            ack_ce: opt_delta_dec::<Option<u64>>(&c.ack_ce),
             ack_has_ranges: hexane::decoder::<bool>(&c.ack_has_ranges),
             ack_range_count: hexane::decoder::<u64>(&c.ack_range_count),
             ack_range_start: DeltaDecoder::<u64>::new(&c.ack_range_start),
@@ -1391,8 +1797,14 @@ impl<'a> FrameColDec<'a> {
             dgram_raw_present: opt_bool_dec(&c.dgram_raw_present),
             dgram_raw_len: opt_rle_dec::<Option<u64>>(&c.dgram_raw_len),
             dgram_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.dgram_raw_payload_len),
-            path_challenge_data: opt_rle_dec::<Option<String>>(&c.path_challenge_data),
-            path_response_data: opt_rle_dec::<Option<String>>(&c.path_response_data),
+            path_challenge_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.path_challenge_bytes),
+            path_response_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.path_response_bytes),
+            ncid_path_id: hexane::decoder::<u64>(&c.ncid_path_id),
+            ncid_seq: hexane::decoder::<u64>(&c.ncid_seq),
+            ncid_retire_prior_to: hexane::decoder::<u64>(&c.ncid_retire_prior_to),
+            ncid_cid_len: opt_rle_dec::<Option<u64>>(&c.ncid_cid_len),
+            ncid_cid_bytes: hexane::decoder::<Vec<u8>>(&c.ncid_cid_bytes),
+            ncid_reset_token_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.ncid_reset_token_bytes),
             fallback_json: hexane::decoder::<String>(&c.fallback_json),
         }
     }
@@ -1423,7 +1835,6 @@ impl<'a> FrameColDec<'a> {
         match kind {
             FrameKind::Stream => {
                 let stream_id = self.stream_id.next().context("missing stream_id")?;
-                let offset = self.stream_offset.next().context("missing stream_offset")?;
                 let fin = match next_or_default(&mut self.stream_fin, 0) {
                     0 => None,
                     1 => Some(false),
@@ -1433,6 +1844,20 @@ impl<'a> FrameColDec<'a> {
                 let rp = next_or_default(&mut self.stream_raw_present, false);
                 let rl = next_or_default(&mut self.stream_raw_len, None);
                 let rpl = next_or_default(&mut self.stream_raw_payload_len, None);
+                let offset = match self
+                    .stream_offset_gap
+                    .next()
+                    .context("missing stream_offset_gap")?
+                {
+                    None => None,
+                    Some(gap) => {
+                        let expected = self.expected_stream_offset.entry(stream_id).or_insert(0);
+                        let off_i = *expected + gap;
+                        let advance = rpl.or(rl).unwrap_or(0) as i64;
+                        *expected = off_i.saturating_add(advance);
+                        Some(off_i as u64)
+                    }
+                };
                 Ok(QuicFrame::Stream {
                     stream_id,
                     offset,
@@ -1442,27 +1867,33 @@ impl<'a> FrameColDec<'a> {
             }
             FrameKind::Ack => {
                 let ack_delay = next_or_default(&mut self.ack_delay_bits, None).map(f32::from_bits);
+                let ect0 = next_or_default(&mut self.ack_ect0, None);
+                let ect1 = next_or_default(&mut self.ack_ect1, None);
+                let ce = next_or_default(&mut self.ack_ce, None);
                 let acked_ranges = self.next_ack_ranges()?;
                 Ok(QuicFrame::Ack {
                     ack_delay,
                     acked_ranges,
-                    ect1: None,
-                    ect0: None,
-                    ce: None,
+                    ect1,
+                    ect0,
+                    ce,
                     raw: None,
                 })
             }
             FrameKind::PathAck => {
                 let path_id = self.ack_path_id.next().context("missing ack_path_id")?;
                 let ack_delay = next_or_default(&mut self.ack_delay_bits, None).map(f32::from_bits);
+                let ect0 = next_or_default(&mut self.ack_ect0, None);
+                let ect1 = next_or_default(&mut self.ack_ect1, None);
+                let ce = next_or_default(&mut self.ack_ce, None);
                 let acked_ranges = self.next_ack_ranges()?;
                 Ok(QuicFrame::PathAck {
                     path_id,
                     ack_delay,
                     acked_ranges,
-                    ect1: None,
-                    ect0: None,
-                    ce: None,
+                    ect1,
+                    ect0,
+                    ce,
                     raw: None,
                 })
             }
@@ -1475,6 +1906,7 @@ impl<'a> FrameColDec<'a> {
                 })
             }
             FrameKind::Ping => Ok(QuicFrame::Ping { raw: None }),
+            FrameKind::ImmediateAck => Ok(QuicFrame::ImmediateAck { raw: None }),
             FrameKind::MaxData => Ok(QuicFrame::MaxData {
                 maximum: self.max_data_val.next().context("missing max_data_val")?,
                 raw: None,
@@ -1506,13 +1938,63 @@ impl<'a> FrameColDec<'a> {
                 })
             }
             FrameKind::PathChallenge => Ok(QuicFrame::PathChallenge {
-                data: next_or_default(&mut self.path_challenge_data, None).map(str::to_owned),
+                data: next_or_default(&mut self.path_challenge_bytes, None)
+                    .map(|b| format!("PATH_CHALLENGE({})", encode_lower_hex(b))),
                 raw: None,
             }),
             FrameKind::PathResponse => Ok(QuicFrame::PathResponse {
-                data: next_or_default(&mut self.path_response_data, None).map(str::to_owned),
+                data: next_or_default(&mut self.path_response_bytes, None)
+                    .map(|b| format!("PATH_RESPONSE({})", encode_lower_hex(b))),
                 raw: None,
             }),
+            FrameKind::NewConnectionId => {
+                let sequence_number = self.ncid_seq.next().context("missing ncid_seq")?;
+                let retire_prior_to = self
+                    .ncid_retire_prior_to
+                    .next()
+                    .context("missing ncid_retire_prior_to")?;
+                let connection_id_length =
+                    next_or_default(&mut self.ncid_cid_len, None).map(|v| v as u8);
+                let cid_bytes = self
+                    .ncid_cid_bytes
+                    .next()
+                    .context("missing ncid_cid_bytes")?;
+                let reset_token =
+                    next_or_default(&mut self.ncid_reset_token_bytes, None).map(encode_lower_hex);
+                Ok(QuicFrame::NewConnectionId {
+                    sequence_number,
+                    retire_prior_to,
+                    connection_id_length,
+                    connection_id: encode_lower_hex(cid_bytes),
+                    stateless_reset_token: reset_token,
+                    raw: None,
+                })
+            }
+            FrameKind::PathNewConnectionId => {
+                let path_id = self.ncid_path_id.next().context("missing ncid_path_id")?;
+                let sequence_number = self.ncid_seq.next().context("missing ncid_seq")?;
+                let retire_prior_to = self
+                    .ncid_retire_prior_to
+                    .next()
+                    .context("missing ncid_retire_prior_to")?;
+                let connection_id_length =
+                    next_or_default(&mut self.ncid_cid_len, None).map(|v| v as u8);
+                let cid_bytes = self
+                    .ncid_cid_bytes
+                    .next()
+                    .context("missing ncid_cid_bytes")?;
+                let reset_token =
+                    next_or_default(&mut self.ncid_reset_token_bytes, None).map(encode_lower_hex);
+                Ok(QuicFrame::PathNewConnectionId {
+                    path_id,
+                    sequence_number,
+                    retire_prior_to,
+                    connection_id_length,
+                    connection_id: encode_lower_hex(cid_bytes),
+                    stateless_reset_token: reset_token,
+                    raw: None,
+                })
+            }
             FrameKind::FallbackRaw => {
                 let raw = self.fallback_json.next().context("missing fallback_json")?;
                 serde_json::from_str(raw).context("deserialize fallback QuicFrame")
@@ -1526,13 +2008,13 @@ impl<'a> FrameColDec<'a> {
 pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
     let mut time_us = DeltaDecoder::<i64>::new(&chunk.time_us);
     let mut time_exact_bits = opt_rle_dec::<Option<u64>>(&chunk.time_exact_bits);
-    let mut event_kind = hexane::decoder::<u64>(&chunk.event_kind);
-    let mut tuple_id = opt_rle_dec::<Option<String>>(&chunk.tuple_id);
+    let mut event_tag = hexane::decoder::<u64>(&chunk.event_tag);
 
     let mut sent = PacketColDec::new(&chunk.sent);
     let mut recv = PacketColDec::new(&chunk.recv);
     let mut frames = FrameColDec::new(&chunk.frames);
 
+    let mut m_tuple = opt_rle_dec::<Option<String>>(&chunk.metrics.tuple_id);
     let mut m_path_id = opt_rle_dec::<Option<u64>>(&chunk.metrics.path_id);
     let mut m_min_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.min_rtt_bits);
     let mut m_smoothed_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.smoothed_rtt_bits);
@@ -1545,11 +2027,12 @@ pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
     let mut m_pif = opt_delta_dec::<Option<u64>>(&chunk.metrics.packets_in_flight);
     let mut m_pacing = opt_delta_dec::<Option<u64>>(&chunk.metrics.pacing_rate);
 
-    let mut t_path_id = opt_rle_dec::<Option<u64>>(&chunk.timers.path_id);
-    let mut t_type = opt_rle_dec::<Option<String>>(&chunk.timers.timer_type);
-    let mut t_event = hexane::decoder::<u64>(&chunk.timers.event_type);
-    let mut t_delta = opt_rle_dec::<Option<u32>>(&chunk.timers.delta_bits);
+    let mut t_path_id = hexane::decoder::<u64>(&chunk.timers.path_id);
+    let mut t_delta_xor = opt_rle_dec::<u32>(&chunk.timers.delta_xor);
+    let mut t_tuple = hexane::decoder::<String>(&chunk.timers.tuple_id);
+    let mut t_prev_delta: HashMap<Option<&str>, u32> = HashMap::new();
 
+    let mut l_tuple = opt_rle_dec::<Option<String>>(&chunk.lost.tuple_id);
     let mut l_pt = hexane::decoder::<u64>(&chunk.lost.packet_type);
     let mut l_pn = DeltaDecoder::<Option<u64>>::new(&chunk.lost.pn);
     let mut l_len = opt_rle_dec::<Option<u64>>(&chunk.lost.length);
@@ -1566,16 +2049,15 @@ pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
             Some(bits) => f64::from_bits(bits),
             None => (us as f64) / 1000.0,
         };
-        let kind = EventKind::try_from(event_kind.next().context("missing event_kind")?)?;
-        let tuple = next_or_default(&mut tuple_id, None).map(str::to_owned);
+        let tag = event_tag.next().context("missing event_tag")?;
 
-        match kind {
-            EventKind::FallbackRaw => {
+        match tag {
+            TAG_FALLBACK_RAW => {
                 let raw = fallback.next().context("missing fallback_raw_json")?;
                 out.push(raw.to_owned());
             }
-            EventKind::PacketSent => {
-                let p = sent.next_parts(&mut frames)?;
+            TAG_PACKET_SENT => {
+                let p = sent.next_parts(&chunk.cid_dict, &mut frames)?;
                 let mut ev = Event::with_time(
                     time,
                     EventData::QuicPacketSent(PacketSent {
@@ -1586,11 +2068,11 @@ pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
                         ..Default::default()
                     }),
                 );
-                ev.tuple = tuple;
+                ev.tuple = p.tuple;
                 out.push(serde_json::to_string(&ev)?);
             }
-            EventKind::PacketReceived => {
-                let p = recv.next_parts(&mut frames)?;
+            TAG_PACKET_RECEIVED => {
+                let p = recv.next_parts(&chunk.cid_dict, &mut frames)?;
                 let mut ev = Event::with_time(
                     time,
                     EventData::QuicPacketReceived(PacketReceived {
@@ -1600,10 +2082,11 @@ pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
                         ..Default::default()
                     }),
                 );
-                ev.tuple = tuple;
+                ev.tuple = p.tuple;
                 out.push(serde_json::to_string(&ev)?);
             }
-            EventKind::MetricsUpdated => {
+            TAG_METRICS_UPDATED => {
+                let tuple = next_or_default(&mut m_tuple, None).map(str::to_owned);
                 let m = RecoveryMetricsUpdated {
                     ex_data: Default::default(),
                     path_id: next_or_default(&mut m_path_id, None),
@@ -1622,26 +2105,8 @@ pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
                 ev.tuple = tuple;
                 out.push(serde_json::to_string(&ev)?);
             }
-            EventKind::TimerUpdated => {
-                let tt = match next_or_default(&mut t_type, None) {
-                    None => None,
-                    Some(s) => Some(timer_type_from_str(s)?),
-                };
-                let t = TimerUpdated {
-                    path_id: next_or_default(&mut t_path_id, None),
-                    timer_type: tt,
-                    timer_id: None,
-                    packet_number_space: None,
-                    event_type: timer_event_from_u64(
-                        t_event.next().context("missing timer event_type")?,
-                    )?,
-                    delta: next_or_default(&mut t_delta, None).map(f32::from_bits),
-                };
-                let mut ev = Event::with_time(time, EventData::QuicTimerUpdated(t));
-                ev.tuple = tuple;
-                out.push(serde_json::to_string(&ev)?);
-            }
-            EventKind::PacketLost => {
+            TAG_PACKET_LOST => {
+                let tuple = next_or_default(&mut l_tuple, None).map(str::to_owned);
                 let pt = packet_type_from_u64(l_pt.next().context("missing lost packet_type")?)?;
                 let pn = l_pn.next().context("missing lost pn")?;
                 let length = next_or_default(&mut l_len, None).map(|v| v as u16);
@@ -1658,6 +2123,47 @@ pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
                     trigger,
                 };
                 let mut ev = Event::with_time(time, EventData::QuicPacketLost(l));
+                ev.tuple = tuple;
+                out.push(serde_json::to_string(&ev)?);
+            }
+            timer_tag => {
+                let idx = (timer_tag - TAG_TIMER_BASE) as usize;
+                let def = chunk
+                    .timer_dict
+                    .get(idx)
+                    .with_context(|| format!("timer_dict index {idx} out of bounds"))?;
+                let path_id = if def.has_path_id {
+                    Some(t_path_id.next().context("missing timer path_id")?)
+                } else {
+                    None
+                };
+                let delta = if def.has_delta {
+                    let x = next_or_default(&mut t_delta_xor, 0);
+                    let prev = t_prev_delta.entry(def.timer_type.as_deref()).or_insert(0);
+                    let bits = *prev ^ x;
+                    *prev = bits;
+                    Some(f32::from_bits(bits))
+                } else {
+                    None
+                };
+                let tuple = if def.has_tuple {
+                    Some(t_tuple.next().context("missing timer tuple")?.to_owned())
+                } else {
+                    None
+                };
+                let timer_type = match def.timer_type.as_deref() {
+                    None => None,
+                    Some(s) => Some(timer_type_from_str(s)?),
+                };
+                let t = TimerUpdated {
+                    path_id,
+                    timer_type,
+                    timer_id: None,
+                    packet_number_space: None,
+                    event_type: timer_event_from_u8(def.event_type)?,
+                    delta,
+                };
+                let mut ev = Event::with_time(time, EventData::QuicTimerUpdated(t));
                 ev.tuple = tuple;
                 out.push(serde_json::to_string(&ev)?);
             }

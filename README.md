@@ -10,21 +10,22 @@ QUIC packet traces are mostly monotonic or run-length-compressible integers: seq
 
 Encoding hot events into streaming `hexane` delta/RLE columns before zstd-compressing each chunk removes the decimal ASCII entropy that zstd alone cannot eliminate.
 
-Measured on a real 10 MiB QUIC transfer (`noq` / `iroh`, 83,746 events across client + server, 100% lossless round-trip verified):
+Measured on a real 10 MiB QUIC transfer (`noq` / `iroh`, 84,616 events across client + server, 100% lossless round-trip verified):
 
-| Side | Events | Raw qlog JSON-SEQ | Raw + `zstd(6)` | `hexane` only | **`hexane + zstd(6)`** | Ratio |
+| Side | Events | Raw qlog JSON-SEQ | Raw + `zstd(9)` | `hexane` only | **`hexane + zstd(9)`** | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| Client | 40,249 | 6.23 MB (154.8 B/ev) | 105.2 KB (2.6 B/ev, 59.2×) | 855.8 KB | **35.3 KB (0.9 B/ev)** | **176.7×** |
-| Server | 43,497 | 6.80 MB (156.2 B/ev) | 128.1 KB (2.9 B/ev, 53.0×) | 949.8 KB | **49.8 KB (1.1 B/ev)** | **136.5×** |
+| Client | 40,618 | 6.29 MB (154.9 B/ev) | 92.2 KB (2.3 B/ev, 68.2×) | **76.4 KB (82.3×)** | **21.5 KB (0.5 B/ev)** | **293.2×** |
+| Server | 43,998 | 6.88 MB (156.3 B/ev) | 114.3 KB (2.6 B/ev, 60.2×) | **96.7 KB (71.1×)** | **32.5 KB (0.7 B/ev)** | **211.3×** |
 
-Total SQLite WAL file on disk for both traces + metadata + indexes: **132 KB** (~3× smaller than `qlog.zst`, ~155× smaller than raw qlog).
+Even without zstd, `hexane` alone beats `zstd(9)` on raw qlog JSON-SEQ; with `zstd(9)` on top, both sides combined shrink from **13.2 MB → 54.0 KB** (~**244× overall**, ~**3.8× smaller than `qlog.zst(9)`**).
 
 ## How it works
 
 - **Streaming columnar encoding (`src/codec.rs`):**
-  - Separate sent and received packet tables so packet numbers delta-encode as `+1`.
-  - Flat frames table for hot QUIC frames (`Stream`, `Ack`, `PathAck`, `Padding`, `Ping`, `MaxData`, `MaxStreamData`, `Crypto`, `Datagram`, `PathChallenge`, `PathResponse`).
-  - `RecoveryMetricsUpdated` (IEEE-754 `f32::to_bits()` delta encoding for RTTs, RLE for `ssthresh` including `u64::MAX`), `TimerUpdated`, and `PacketLost`.
+  - Separate sent and received packet tables with per-`path_id` `packet_number` deltas (`+1` even on interleaved multipath traffic), dictionary-interned `scid`/`dcid`, and elided default `tuple` (`"p{path_id}"`).
+  - `TimerUpdated` `(timer_type, event_type, flags)` shapes are dictionary-interned directly into the master `event_tag` stream (turning repeating packet+timer bursts into tight LZ77 matches), while `delta` is XOR-encoded per `timer_type` so constant-period timers (`keep_alive`, `idle_timeout`, `path_idle`, `ack`) collapse to runs of `0`.
+  - Flat frames table for hot QUIC frames (`Stream` with contiguous offset-gap encoding, `Ack`/`PathAck` including ECN counters, `Padding`, `Ping`, `ImmediateAck`, `MaxData`, `MaxStreamData`, `Crypto`, `Datagram`, plus binary-decoded hex for `PathChallenge`, `PathResponse`, `NewConnectionId`, and `PathNewConnectionId`).
+  - `RecoveryMetricsUpdated` (IEEE-754 `f32::to_bits()` delta encoding for RTTs, RLE for `ssthresh` including `u64::MAX`) and `PacketLost`.
   - Unused optional columns emit zero bytes (`save_to_unless`).
   - **Lossless fallback:** rare events (`ConnectionStarted`, `ParametersSet`, `TupleAssigned`), uncommon optional fields, and unknown future events/frames are stored verbatim in a JSON string column so round-trip decoding never drops data.
 - **SQLite WAL store (`src/store.rs`):**

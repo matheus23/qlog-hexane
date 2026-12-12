@@ -57,10 +57,13 @@ enum Cmd {
     Bench {
         /// Input .qlog file path
         input: PathBuf,
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 16384)]
         chunk_events: u32,
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 9)]
         zstd_level: i32,
+        /// Print top per-column byte breakdown
+        #[arg(long, default_value_t = false)]
+        breakdown: bool,
     },
 }
 
@@ -72,10 +75,10 @@ struct EncodeArgs {
     #[arg(long)]
     db: PathBuf,
     /// Events per hexane chunk
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 16384)]
     chunk_events: u32,
     /// Zstd level (0 = disable zstd, store raw hexane)
-    #[arg(long, default_value_t = 6)]
+    #[arg(long, default_value_t = 9)]
     zstd_level: i32,
     /// Embed metadata into the trace header's custom_fields
     #[arg(long, default_value_t = false)]
@@ -298,6 +301,7 @@ fn main() -> Result<()> {
             input,
             chunk_events,
             zstd_level,
+            breakdown,
         } => {
             let raw_file = std::fs::read(&input).with_context(|| format!("read {}", input.display()))?;
             let raw_zstd = zstd::bulk::compress(&raw_file, zstd_level)?;
@@ -314,9 +318,14 @@ fn main() -> Result<()> {
             let mut chunks_hex_zstd = 0usize;
             let mut decoded_events: Vec<String> = Vec::new();
             let mut chunk_count = 0usize;
+            let mut col_totals: std::collections::BTreeMap<&'static str, usize> =
+                std::collections::BTreeMap::new();
 
             let mut finish_one = |enc: ChunkEncoder| -> Result<()> {
                 let chunk = enc.finish();
+                for (name, sz) in chunk.column_sizes() {
+                    *col_totals.entry(name).or_default() += sz;
+                }
                 let (_, b_hex) = serialize_chunk(&chunk, None)?;
                 let (codec_z, b_zstd) = serialize_chunk(&chunk, Some(zstd_level))?;
                 chunks_hex_only += b_hex.len();
@@ -383,6 +392,19 @@ fn main() -> Result<()> {
                 chunks_hex_zstd as f64 / n,
                 raw_len as f64 / chunks_hex_zstd.max(1) as f64
             );
+            if breakdown {
+                let mut cols: Vec<_> = col_totals.into_iter().collect();
+                cols.sort_by_key(|a| std::cmp::Reverse(a.1));
+                println!("  --- top hexane columns (pre-zstd) ---");
+                for (name, sz) in cols.into_iter().take(20) {
+                    println!(
+                        "    {:<30} {:>9} B  ({:>5.1}%)",
+                        name,
+                        sz,
+                        (sz as f64 * 100.0) / chunks_hex_only.max(1) as f64
+                    );
+                }
+            }
         }
     }
     Ok(())
