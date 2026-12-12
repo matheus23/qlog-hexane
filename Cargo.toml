@@ -1,0 +1,19 @@
+[package]
+name = "qlog-hexane"
+version = "0.1.0"
+edition = "2024"
+description = "Lossless qlog JSON-SEQ transcoder into zstd-compressed hexane columnar chunks stored in SQLite"
+readme = "README.md"
+repository = "https://github.com/matheus23/qlog-hexane"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+hexane = "1.0.0-alpha.5"
+postcard = { version = "1.1", features = ["alloc"] }
+qlog = { package = "n0-qlog", version = "0.2.0" }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = { version = "0.14", default-features = false }
