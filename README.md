@@ -22,19 +22,19 @@ Even without zstd, `hexane` alone beats `zstd(9)` on raw qlog JSON-SEQ; with `zs
 ## How it works
 
 - **Streaming columnar encoding (`src/codec.rs`):**
-  - Separate sent and received packet tables with per-`path_id` `packet_number` deltas (`+1` even on interleaved multipath traffic), dictionary-interned `scid`/`dcid`, and elided default `tuple` (`"p{path_id}"`).
+  - Separate sent and received packet tables with per-`(path_id, pn_space)` `packet_number` deltas (`+1` even on interleaved multipath and handshake/app-data traffic), dictionary-interned `scid`/`dcid`, and elided canonical default `tuple` (`"p{path_id}"`).
   - `TimerUpdated` `(timer_type, event_type, flags)` shapes are dictionary-interned directly into the master `event_tag` stream (turning repeating packet+timer bursts into tight LZ77 matches), while `delta` is XOR-encoded per `timer_type` so constant-period timers (`keep_alive`, `idle_timeout`, `path_idle`, `ack`) collapse to runs of `0`.
-  - Flat frames table for hot QUIC frames (`Stream` with contiguous offset-gap encoding, `Ack`/`PathAck` including ECN counters, `Padding`, `Ping`, `ImmediateAck`, `MaxData`, `MaxStreamData`, `Crypto`, `Datagram`, plus binary-decoded hex for `PathChallenge`, `PathResponse`, `NewConnectionId`, and `PathNewConnectionId`).
+  - Flat frames table for hot QUIC frames (`Stream` with direction-aware contiguous offset-gap encoding, `Ack`/`PathAck` including ECN counters, `Padding`, `Ping`, `ImmediateAck`, `MaxData`, `MaxStreamData`, `Crypto`, `Datagram`, plus binary-decoded hex for `PathChallenge`, `PathResponse`, `NewConnectionId`, and `PathNewConnectionId`).
   - `RecoveryMetricsUpdated` (IEEE-754 `f32::to_bits()` delta encoding for RTTs, RLE for `ssthresh` including `u64::MAX`) and `PacketLost`.
-  - Unused optional columns emit zero bytes (`save_to_unless`).
-  - **Lossless fallback:** rare events (`ConnectionStarted`, `ParametersSet`, `TupleAssigned`), uncommon optional fields, and unknown future events/frames are stored verbatim in a JSON string column so round-trip decoding never drops data.
+  - Unused optional columns emit zero bytes (`save_to_unless`); every serialized chunk is wrapped in a `QHX` + format-version + IEEE CRC32 envelope.
+  - **Lossless guarantee:** preserves exact typed `n0-qlog` `Event` equivalence for all recognized events and frames (including bit-exact timestamps, `-0.0`, and extreme values). Unrecognized/future event types or events that fail `n0-qlog` deserialization are stored verbatim in a raw JSON fallback column.
 - **SQLite WAL store (`src/store.rs`):**
-  - Stores trace headers, indexed metadata (`host`, `flavor`, `role`, `cid`, `side`, `iroh_version`, `iroh_commit`, `noq_version`, `noq_commit`, plus arbitrary `extra` key-value pairs), and compressed chunk `BLOB`s.
-  - Safe for multiple concurrent processes writing to the same DB (`journal_mode=WAL`, `busy_timeout=5000`).
-  - Built-in size-budget pruning (`prune_to_max_bytes`).
+  - Stores trace headers, structured metadata (`host`, `flavor`, `role`, `cid`, `side`, `iroh_version`, `iroh_commit`, `noq_version`, `noq_commit`, plus arbitrary `extra` key-value pairs; indexes on `started_ms` and `(flavor, iroh_commit)`), and compressed chunk `BLOB`s.
+  - Safe for multiple concurrent processes writing to the same DB (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`), with transactional `BEGIN IMMEDIATE` pruning and consistent WAL snapshot exports.
+  - Built-in compressed-payload size-budget pruning (`prune_to_max_bytes`, tracking stored chunk BLOB bytes; optional `--finalize-abandoned-hours` to reclaim crash-abandoned traces).
 - **Non-blocking writer (`src/writer.rs`):**
-  - `QlogHexaneWriter` implements `std::io::Write + Send + Sync` as a drop-in writer for `noq_proto::QlogConfig::new`.
-  - Copies bytes into small batches and sends via a bounded `sync_channel::try_send` to a background worker thread — zero parsing, compression, or SQLite I/O on the QUIC hot path.
+  - `QlogHexaneWriter` implements `std::io::Write + Send + Sync` as a drop-in writer for `noq_proto::QlogConfig::new`, with an incremental RFC 7464 JSON-SEQ framing parser (`src/framing.rs`) supporting both single-line and pretty-printed multiline records.
+  - Copies bytes into small batches and sends via a bounded `sync_channel::try_send` to a background worker thread — zero parsing, compression, or SQLite I/O on the QUIC hot path. Exposes cloneable `WriterStats` and `flush_blocking()`.
 
 ## CLI usage
 

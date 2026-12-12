@@ -31,12 +31,15 @@ fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
 fn arb_time() -> impl Strategy<Value = f64> {
     prop_oneof![
         // Typical microsecond-precision timestamps
-        (0i64..10_000_000_000).prop_map(|us| (us as f64) / 1000.0),
+        4 => (0i64..10_000_000_000).prop_map(|us| (us as f64) / 1000.0),
         // Sub-microsecond floats that exercise time_exact_bits fallback
-        (-1e6f64..1e9f64).prop_filter("finite", |x| x.is_finite()),
-        Just(0.0),
-        Just(-0.0),
-        Just(0.000123456789),
+        2 => (-1e6f64..1e9f64).prop_filter("finite", |x| x.is_finite()),
+        1 => Just(0.0),
+        1 => Just(-0.0),
+        1 => Just(0.000123456789),
+        // Extreme timestamps that would overflow i64 deltas if unguarded
+        1 => Just(-1e18),
+        1 => Just(1e18),
     ]
 }
 
@@ -106,6 +109,15 @@ fn arb_raw_info() -> impl Strategy<Value = Option<RawInfo>> {
     prop_oneof![
         2 => Just(None),
         4 => (prop::option::of(0u64..2000), prop::option::of(0u64..2000)).prop_map(
+            |(length, payload_length)| {
+                Some(RawInfo {
+                    length,
+                    payload_length,
+                    data: None,
+                })
+            },
+        ),
+        1 => (prop::option::of(arb_u64()), prop::option::of(arb_u64())).prop_map(
             |(length, payload_length)| {
                 Some(RawInfo {
                     length,
@@ -284,7 +296,9 @@ fn arb_tuple() -> impl Strategy<Value = Option<String>> {
     prop_oneof![
         3 => Just(None),
         3 => (0u64..4).prop_map(|p| Some(format!("p{p}"))),
-        1 => Just(Some("p00".to_owned())), // leading-zero trap!
+        1 => Just(Some("p00".to_owned())),   // leading-zero trap
+        1 => Just(Some("p+1".to_owned())),   // signed-decimal trap
+        1 => Just(Some("p+01".to_owned())),  // signed leading-zero trap
         1 => Just(Some("custom-tuple".to_owned())),
     ]
 }
@@ -909,15 +923,19 @@ proptest! {
                 let mut flipped = valid_bytes.clone();
                 let idx = flip_pos % flipped.len();
                 flipped[idx] ^= flip_mask;
-                if let Ok(c) = deserialize_chunk(c_codec, &flipped) {
-                    let _ = decode_chunk_to_json_lines(&c);
-                }
+                // Envelope CRC32 / magic / version must reject any single-byte corruption.
+                prop_assert!(
+                    deserialize_chunk(c_codec, &flipped).is_err(),
+                    "corrupted chunk at byte {idx} was silently accepted"
+                );
 
                 let cut = (valid_bytes.len() * trunc_frac) / 100;
-                if cut < valid_bytes.len()
-                    && let Ok(c) = deserialize_chunk(c_codec, &valid_bytes[..cut])
-                {
-                    let _ = decode_chunk_to_json_lines(&c);
+                if cut < valid_bytes.len() {
+                    prop_assert!(
+                        deserialize_chunk(c_codec, &valid_bytes[..cut]).is_err(),
+                        "truncated chunk ({cut}/{} bytes) was silently accepted",
+                        valid_bytes.len()
+                    );
                 }
             }
         }

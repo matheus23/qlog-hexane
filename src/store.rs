@@ -7,8 +7,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{
@@ -148,8 +148,37 @@ impl SqliteStore {
         Ok(Self { conn, path })
     }
 
+    /// Open an existing SQLite database in read-only mode without creating files,
+    /// directories, or mutating schema/WAL state.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            bail!("database not found: {}", path.display());
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open sqlite db read-only at {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self { conn, path })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns `true` if a trace with `trace_id` exists in the store.
+    pub fn trace_exists(&self, trace_id: i64) -> Result<bool> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM traces WHERE id = ?1",
+                params![trace_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
     }
 
     /// Insert a new trace header and return its `trace_id`.
@@ -213,7 +242,7 @@ impl SqliteStore {
                 blob,
             ],
         )?;
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE traces
              SET event_count = event_count + ?1,
                  raw_bytes = raw_bytes + ?2,
@@ -226,37 +255,63 @@ impl SqliteStore {
                 trace_id,
             ],
         )?;
+        if updated != 1 {
+            bail!("trace {trace_id} not found while appending chunk {chunk_seq}");
+        }
         tx.commit()?;
         Ok(blob_len)
     }
 
     /// Mark a trace finished with its end timestamp.
     pub fn finish_trace(&self, trace_id: i64, ended_ms: i64) -> Result<()> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE traces SET ended_ms = ?1 WHERE id = ?2",
             params![ended_ms, trace_id],
         )?;
+        if updated != 1 {
+            bail!("trace {trace_id} not found");
+        }
         Ok(())
     }
 
-    /// Delete oldest traces until total `compressed_bytes` is at most `max_bytes`.
-    /// Returns the number of traces pruned.
-    pub fn prune_to_max_bytes(&mut self, max_bytes: u64) -> Result<usize> {
-        let total: i64 = self
+    /// Mark crash-abandoned in-flight traces (`ended_ms IS NULL` and `started_ms < older_than_ms`)
+    /// as finished so [`Self::prune_to_max_bytes`] can reclaim their space.
+    pub fn finalize_abandoned_traces(&mut self, older_than_ms: i64) -> Result<usize> {
+        let now = now_unix_ms();
+        let tx = self
             .conn
-            .query_row(
-                "SELECT COALESCE(SUM(compressed_bytes), 0) FROM traces",
-                [],
-                |r| r.get(0),
-            )?;
-        if (total as u64) <= max_bytes {
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = tx.execute(
+            "UPDATE traces SET ended_ms = ?1 WHERE ended_ms IS NULL AND started_ms < ?2",
+            params![now, older_than_ms],
+        )?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Delete oldest finished traces until total `compressed_bytes` is at most `max_bytes`.
+    ///
+    /// Runs inside a single `BEGIN IMMEDIATE` transaction so concurrent pruners cannot
+    /// double-delete against stale totals. Returns the number of traces actually deleted.
+    pub fn prune_to_max_bytes(&mut self, max_bytes: u64) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(compressed_bytes), 0) FROM traces",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_u = total.max(0) as u64;
+        if total_u <= max_bytes {
             return Ok(0);
         }
 
-        let mut remaining = total as u64;
+        let mut remaining = total_u;
         let mut to_delete = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT id, compressed_bytes FROM traces
                  WHERE ended_ms IS NOT NULL
                  ORDER BY started_ms ASC, id ASC",
@@ -273,16 +328,12 @@ impl SqliteStore {
             }
         }
 
-        if to_delete.is_empty() {
-            return Ok(0);
-        }
-
-        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
         for id in &to_delete {
-            tx.execute("DELETE FROM traces WHERE id = ?1", params![id])?;
+            deleted += tx.execute("DELETE FROM traces WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
-        Ok(to_delete.len())
+        Ok(deleted)
     }
 
     pub fn list_traces(&self, limit: usize) -> Result<Vec<TraceSummary>> {
@@ -343,11 +394,15 @@ impl SqliteStore {
         mut out: impl Write,
         embed_meta: bool,
     ) -> Result<u64> {
-        let row: Option<(String, TraceMeta)> = self
-            .conn
+        // Hold a single consistent WAL read snapshot across header + chunk queries so
+        // concurrent pruning cannot delete chunks after reading the header.
+        let tx = self.conn.unchecked_transaction()?;
+
+        let row: Option<(String, TraceMeta, i64)> = tx
             .query_row(
                 "SELECT header_json, cid, side, host, flavor, role,
-                        iroh_version, iroh_commit, noq_version, noq_commit, meta_json
+                        iroh_version, iroh_commit, noq_version, noq_commit, meta_json,
+                        event_count
                  FROM traces WHERE id = ?1",
                 params![trace_id],
                 |r| {
@@ -370,12 +425,14 @@ impl SqliteStore {
                             noq_commit: r.get(9)?,
                             extra,
                         },
+                        r.get(11)?,
                     ))
                 },
             )
             .optional()?;
 
-        let (header_json, meta) = row.with_context(|| format!("trace {trace_id} not found"))?;
+        let (header_json, meta, expected_trace_events) =
+            row.with_context(|| format!("trace {trace_id} not found"))?;
 
         let header_to_write = if embed_meta {
             inject_meta_into_header(&header_json, &meta)?
@@ -387,25 +444,50 @@ impl SqliteStore {
         out.write_all(header_to_write.as_bytes())?;
         out.write_all(b"\n")?;
 
-        let mut stmt = self.conn.prepare(
-            "SELECT codec, data FROM chunks
-             WHERE trace_id = ?1
-             ORDER BY chunk_seq ASC",
-        )?;
-        let mut rows = stmt.query(params![trace_id])?;
         let mut total_events = 0u64;
-        while let Some(row) = rows.next()? {
-            let codec_u8: i64 = row.get(0)?;
-            let data: Vec<u8> = row.get(1)?;
-            let codec = ChunkCodec::try_from(codec_u8 as u8)?;
-            let chunk = deserialize_chunk(codec, &data)?;
-            let lines = decode_chunk_to_json_lines(&chunk)?;
-            for line in lines {
-                out.write_all(&[JSON_SEQ_RS])?;
-                out.write_all(line.as_bytes())?;
-                out.write_all(b"\n")?;
-                total_events += 1;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT chunk_seq, event_count, codec, data FROM chunks
+                 WHERE trace_id = ?1
+                 ORDER BY chunk_seq ASC",
+            )?;
+            let mut rows = stmt.query(params![trace_id])?;
+            let mut expected_seq = 0i64;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                if seq != expected_seq {
+                    bail!(
+                        "trace {trace_id} missing chunk_seq {expected_seq} (found {seq})"
+                    );
+                }
+                expected_seq += 1;
+
+                let expected_chunk_events: i64 = row.get(1)?;
+                let codec_i64: i64 = row.get(2)?;
+                let data: Vec<u8> = row.get(3)?;
+                let codec_u8 = u8::try_from(codec_i64)
+                    .with_context(|| format!("invalid codec value {codec_i64}"))?;
+                let codec = ChunkCodec::try_from(codec_u8)?;
+                let chunk = deserialize_chunk(codec, &data)?;
+                let lines = decode_chunk_to_json_lines(&chunk)?;
+                if lines.len() as i64 != expected_chunk_events {
+                    bail!(
+                        "trace {trace_id} chunk {seq} event count mismatch: decoded {}, db says {expected_chunk_events}",
+                        lines.len()
+                    );
+                }
+                for line in lines {
+                    out.write_all(&[JSON_SEQ_RS])?;
+                    out.write_all(line.as_bytes())?;
+                    out.write_all(b"\n")?;
+                    total_events += 1;
+                }
             }
+        }
+        if total_events as i64 != expected_trace_events {
+            bail!(
+                "trace {trace_id} total event count mismatch: decoded {total_events}, db says {expected_trace_events}"
+            );
         }
         out.flush()?;
         Ok(total_events)
