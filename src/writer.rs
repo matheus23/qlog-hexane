@@ -65,7 +65,7 @@ impl WriterConfig {
 }
 
 enum Msg {
-    Bytes(Vec<u8>),
+    Bytes { data: Vec<u8>, after_drop: bool },
     Flush,
 }
 
@@ -74,6 +74,7 @@ pub struct QlogHexaneWriter {
     tx: Option<SyncSender<Msg>>,
     pending: Vec<u8>,
     batch_bytes: usize,
+    dropped_since_last_send: bool,
     dropped_writes: Arc<AtomicU64>,
     dropped_bytes: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
@@ -95,6 +96,7 @@ impl QlogHexaneWriter {
             tx: Some(tx),
             pending: Vec::with_capacity(batch_bytes),
             batch_bytes,
+            dropped_since_last_send: false,
             dropped_writes,
             dropped_bytes,
             worker,
@@ -119,9 +121,19 @@ impl QlogHexaneWriter {
         };
         let buf = std::mem::replace(&mut self.pending, Vec::with_capacity(self.batch_bytes));
         let len = buf.len() as u64;
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(Msg::Bytes(buf)) {
-            self.dropped_writes.fetch_add(1, Ordering::Relaxed);
-            self.dropped_bytes.fetch_add(len, Ordering::Relaxed);
+        let after_drop = self.dropped_since_last_send;
+        match tx.try_send(Msg::Bytes {
+            data: buf,
+            after_drop,
+        }) {
+            Ok(()) => {
+                self.dropped_since_last_send = false;
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.dropped_since_last_send = true;
+                self.dropped_writes.fetch_add(1, Ordering::Relaxed);
+                self.dropped_bytes.fetch_add(len, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -237,10 +249,21 @@ fn run_worker(config: WriterConfig, rx: mpsc::Receiver<Msg>) {
         }
     };
 
+    let mut resync_to_newline = false;
     loop {
         match rx.recv_timeout(config.flush_interval) {
-            Ok(Msg::Bytes(bytes)) => {
-                for &b in &bytes {
+            Ok(Msg::Bytes { data, after_drop }) => {
+                if after_drop {
+                    line_buf.clear();
+                    resync_to_newline = true;
+                }
+                for &b in &data {
+                    if resync_to_newline {
+                        if b == b'\n' {
+                            resync_to_newline = false;
+                        }
+                        continue;
+                    }
                     if b == b'\n' {
                         process_line(
                             &line_buf,

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::prelude::*;
 use qlog::events::{
@@ -11,9 +12,20 @@ use qlog::events::{
     },
 };
 use qlog_hexane::{
-    ChunkEncoder, JSON_SEQ_RS, QlogHexaneWriter, SqliteStore, TraceMeta, WriterConfig,
-    decode_chunk_to_json_lines, deserialize_chunk, now_unix_ms, serialize_chunk,
+    ChunkCodec, ChunkEncoder, JSON_SEQ_RS, QlogHexaneWriter, SqliteStore, TraceMeta, WriterConfig,
+    decode_chunk_to_json_lines, deserialize_chunk, inject_meta_into_header, now_unix_ms,
+    serialize_chunk,
 };
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("qlog-hexane-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 /// Finite, JSON-roundtrippable f64 timestamps (including sub-microsecond, zero, negative, large).
 fn arb_time() -> impl Strategy<Value = f64> {
@@ -622,5 +634,610 @@ proptest! {
 
         let _ = std::fs::remove_dir_all(&dir);
         assert_json_events_equal(&orig, &decoded);
+    }
+
+    /// 1. Chunk-boundary metamorphic property: encoding the same event stream with
+    /// different chunk sizes must decode to the exact same sequence of events.
+    #[test]
+    fn metamorphic_chunk_size_independence(
+        events in prop::collection::vec(arb_event(), 1..80),
+        mid_chunk_size in 2u32..17,
+    ) {
+        let orig: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+
+        let run_with_chunk_size = |chunk_sz: u32| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut enc = ChunkEncoder::new();
+            for j in &orig {
+                enc.push_json_line(j).unwrap();
+                if enc.len() >= chunk_sz {
+                    let c = std::mem::take(&mut enc).finish();
+                    let (codec, bytes) = serialize_chunk(&c, Some(3)).unwrap();
+                    let rt = deserialize_chunk(codec, &bytes).unwrap();
+                    out.extend(decode_chunk_to_json_lines(&rt).unwrap());
+                }
+            }
+            if !enc.is_empty() {
+                let c = enc.finish();
+                let (codec, bytes) = serialize_chunk(&c, Some(3)).unwrap();
+                let rt = deserialize_chunk(codec, &bytes).unwrap();
+                out.extend(decode_chunk_to_json_lines(&rt).unwrap());
+            }
+            out
+        };
+
+        let dec_1 = run_with_chunk_size(1);
+        let dec_mid = run_with_chunk_size(mid_chunk_size);
+        let dec_all = run_with_chunk_size(orig.len() as u32);
+
+        assert_json_events_equal(&orig, &dec_1);
+        assert_json_events_equal(&dec_1, &dec_mid);
+        assert_json_events_equal(&dec_1, &dec_all);
+    }
+
+    /// 2. Sparse / all-default column omission (`save_to_unless`) property:
+    /// toggle entire optional columns off per run so `bytes.is_empty()` decode paths
+    /// are exercised systematically alongside realistic monotonic QUIC traffic.
+    #[test]
+    fn sparse_all_default_columns_roundtrip(
+        n_pkts in 1usize..60,
+        use_path_id in any::<bool>(),
+        use_raw in any::<bool>(),
+        use_ecn in any::<bool>(),
+        use_const_timer in any::<bool>(),
+        use_default_tuple in any::<bool>(),
+        use_fin in any::<bool>(),
+        use_zstd in any::<bool>(),
+    ) {
+        let mut events = Vec::new();
+        let pid = if use_path_id { Some(0u64) } else { None };
+        let mut offset = 0u64;
+
+        for i in 0..n_pkts as u64 {
+            let len = 1150u64;
+            let raw = if use_raw {
+                Some(RawInfo {
+                    length: Some(1200),
+                    payload_length: Some(1170),
+                    data: None,
+                })
+            } else {
+                None
+            };
+            let mut sent = Event::with_time(
+                (i as f64) * 0.5,
+                EventData::QuicPacketSent(PacketSent {
+                    header: PacketHeader {
+                        packet_type: PacketType::OneRtt,
+                        packet_number: Some(i),
+                        path_id: pid,
+                        length: if use_raw { Some(1200) } else { None },
+                        ..Default::default()
+                    },
+                    raw,
+                    frames: Some(vec![QuicFrame::Stream {
+                        stream_id: 0,
+                        offset: Some(offset),
+                        fin: if use_fin && i + 1 == n_pkts as u64 {
+                            Some(true)
+                        } else {
+                            None
+                        },
+                        raw: if use_raw {
+                            Some(Box::new(RawInfo {
+                                length: Some(len),
+                                payload_length: None,
+                                data: None,
+                            }))
+                        } else {
+                            None
+                        },
+                    }]),
+                    ..Default::default()
+                }),
+            );
+            offset += len;
+            sent.tuple = if use_default_tuple {
+                pid.map(|p| format!("p{p}"))
+            } else {
+                None
+            };
+            events.push(sent);
+
+            if use_const_timer {
+                events.push(Event::with_time(
+                    (i as f64) * 0.5,
+                    EventData::QuicTimerUpdated(TimerUpdated {
+                        path_id: pid,
+                        timer_type: Some(TimerType::Custom(Cow::Borrowed("keep_alive"))),
+                        timer_id: None,
+                        packet_number_space: None,
+                        event_type: TimerEventType::Set,
+                        delta: Some(5000.0),
+                    }),
+                ));
+            }
+
+            if i % 3 == 0 {
+                let mut recv = Event::with_time(
+                    (i as f64) * 0.5 + 0.1,
+                    EventData::QuicPacketReceived(PacketReceived {
+                        header: PacketHeader {
+                            packet_type: PacketType::OneRtt,
+                            packet_number: Some(i / 3),
+                            path_id: pid,
+                            ..Default::default()
+                        },
+                        frames: Some(vec![QuicFrame::PathAck {
+                            path_id: 0,
+                            ack_delay: None,
+                            acked_ranges: Some(vec![AckRange::new(0, i)]),
+                            ect0: if use_ecn { Some(i + 1) } else { None },
+                            ect1: if use_ecn { Some(0) } else { None },
+                            ce: if use_ecn { Some(0) } else { None },
+                            raw: None,
+                        }]),
+                        ..Default::default()
+                    }),
+                );
+                recv.tuple = if use_default_tuple {
+                    pid.map(|p| format!("p{p}"))
+                } else {
+                    None
+                };
+                events.push(recv);
+            }
+        }
+
+        let orig: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+
+        let mut enc = ChunkEncoder::new();
+        for j in &orig {
+            enc.push_json_line(j).unwrap();
+        }
+        let chunk = enc.finish();
+        let (codec, bytes) = serialize_chunk(&chunk, if use_zstd { Some(6) } else { None }).unwrap();
+        let rt = deserialize_chunk(codec, &bytes).unwrap();
+        let decoded = decode_chunk_to_json_lines(&rt).unwrap();
+
+        assert_json_events_equal(&orig, &decoded);
+    }
+
+    /// 3. Arbitrary / unknown / extended JSON-SEQ events (unknown names, extra ex_data,
+    /// unicode, nested JSON) must never fail and must round-trip losslessly via fallback.
+    #[test]
+    fn arbitrary_unknown_and_extended_json_events_roundtrip(
+        items in prop::collection::vec(
+            (
+                arb_time(),
+                prop_oneof![
+                    Just("custom:my_event".to_owned()),
+                    Just("quic:future_event_2030".to_owned()),
+                    Just("http3:frame_created".to_owned()),
+                    Just("quic:recovery_metrics_updated".to_owned()),
+                ],
+                "[a-zA-Z0-9_\\- äöüß🚀]{0,24}",
+                any::<i64>(),
+                any::<bool>(),
+            ),
+            1..40,
+        )
+    ) {
+        let orig: Vec<String> = items
+            .into_iter()
+            .map(|(time, name, text, num, flag)| {
+                if name == "quic:recovery_metrics_updated" {
+                    // Valid known event WITH custom ex_data extension fields
+                    serde_json::json!({
+                        "time": time,
+                        "name": name,
+                        "data": {
+                            "path_id": 0,
+                            "congestion_window": 12000,
+                            "bbr3_mode": text,
+                            "custom_num": num,
+                        },
+                        "extra_top": flag,
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "time": time,
+                        "name": name,
+                        "data": {
+                            "msg": text,
+                            "n": num,
+                            "ok": flag,
+                            "nested": [1, 2, {"k": text}],
+                        }
+                    })
+                    .to_string()
+                }
+            })
+            .collect();
+
+        let mut enc = ChunkEncoder::new();
+        for j in &orig {
+            enc.push_json_line(j).unwrap();
+        }
+        let chunk = enc.finish();
+        let (codec, bytes) = serialize_chunk(&chunk, Some(3)).unwrap();
+        let rt = deserialize_chunk(codec, &bytes).unwrap();
+        let decoded = decode_chunk_to_json_lines(&rt).unwrap();
+
+        assert_json_events_equal(&orig, &decoded);
+    }
+
+    /// 4. Corrupt / truncated chunk fuzzing: random bytes and mutated valid chunks
+    /// must return `Err` (or valid decoded output if mutation happened to be valid)
+    /// and must NEVER panic.
+    #[test]
+    fn corrupt_or_truncated_chunks_never_panic(
+        random_bytes in prop::collection::vec(any::<u8>(), 0..256),
+        use_zstd_codec in any::<bool>(),
+        events in prop::collection::vec(arb_event(), 1..15),
+        flip_pos in any::<usize>(),
+        flip_mask in 1u8..=255u8,
+        trunc_frac in 0usize..100,
+    ) {
+        let codec = if use_zstd_codec {
+            ChunkCodec::HexaneZstd
+        } else {
+            ChunkCodec::HexaneOnly
+        };
+
+        // 4a. Pure random bytes
+        if let Ok(c) = deserialize_chunk(codec, &random_bytes) {
+            let _ = decode_chunk_to_json_lines(&c);
+        }
+
+        // 4b. Bit-flipped & truncated valid chunk (both uncompressed and zstd)
+        let mut enc = ChunkEncoder::new();
+        for ev in &events {
+            enc.push_event(ev, None).unwrap();
+        }
+        let chunk = enc.finish();
+        for lvl in [None, Some(3)] {
+            let (c_codec, valid_bytes) = serialize_chunk(&chunk, lvl).unwrap();
+            if !valid_bytes.is_empty() {
+                let mut flipped = valid_bytes.clone();
+                let idx = flip_pos % flipped.len();
+                flipped[idx] ^= flip_mask;
+                if let Ok(c) = deserialize_chunk(c_codec, &flipped) {
+                    let _ = decode_chunk_to_json_lines(&c);
+                }
+
+                let cut = (valid_bytes.len() * trunc_frac) / 100;
+                if cut < valid_bytes.len()
+                    && let Ok(c) = deserialize_chunk(c_codec, &valid_bytes[..cut])
+                {
+                    let _ = decode_chunk_to_json_lines(&c);
+                }
+            }
+        }
+    }
+
+    /// 5. Concurrent `QlogHexaneWriter` SQLite WAL stress property:
+    /// multiple threads writing concurrently to the same DB must lose zero traces
+    /// and decode every trace losslessly.
+    #[test]
+    fn concurrent_channel_writers_sqlite_wal_lossless(
+        per_thread_events in prop::collection::vec(prop::collection::vec(arb_event(), 1..25), 2..=4),
+    ) {
+        use std::io::Write as _;
+
+        let dir = fresh_temp_dir("prop-conc");
+        let db_path = dir.join("concurrent.db");
+        let header = r#"{"file_schema":"urn:ietf:params:qlog:file:sequential","serialization_format":"JSON-SEQ","trace":{"vantage_point":{"type":"client"}}}"#;
+
+        let expected: Vec<(String, Vec<String>)> = per_thread_events
+            .into_iter()
+            .enumerate()
+            .map(|(i, evs)| {
+                let cid = format!("cid-{i:04}");
+                let jsons = evs
+                    .iter()
+                    .map(|e| serde_json::to_string(e).unwrap())
+                    .collect();
+                (cid, jsons)
+            })
+            .collect();
+
+        std::thread::scope(|s| {
+            for (cid, jsons) in &expected {
+                let db = db_path.clone();
+                let cid = cid.clone();
+                let jsons = jsons.clone();
+                s.spawn(move || {
+                    let mut cfg = WriterConfig::new(db);
+                    cfg.chunk_events = 5;
+                    cfg.embed_meta_in_header = false;
+                    cfg.zstd_level = Some(3);
+                    cfg.max_db_bytes = None;
+                    cfg.meta.cid = Some(cid);
+                    let mut w = QlogHexaneWriter::spawn(cfg);
+                    w.write_all(&[JSON_SEQ_RS]).unwrap();
+                    w.write_all(header.as_bytes()).unwrap();
+                    w.write_all(b"\n").unwrap();
+                    for j in &jsons {
+                        w.write_all(&[JSON_SEQ_RS]).unwrap();
+                        w.write_all(j.as_bytes()).unwrap();
+                        w.write_all(b"\n").unwrap();
+                    }
+                    w.flush().unwrap();
+                    assert_eq!(w.dropped_writes(), 0);
+                });
+            }
+        });
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        let traces = store.list_traces(100).unwrap();
+        assert_eq!(traces.len(), expected.len());
+
+        for (cid, orig) in &expected {
+            let t = traces
+                .iter()
+                .find(|t| t.meta.cid.as_deref() == Some(cid.as_str()))
+                .expect("missing trace for cid");
+            assert_eq!(t.event_count as usize, orig.len());
+
+            let mut out = Vec::new();
+            let n = store.decode_trace_to_writer(t.id, &mut out, false).unwrap();
+            assert_eq!(n as usize, orig.len());
+            let text = String::from_utf8(out).unwrap();
+            let decoded: Vec<String> = text
+                .lines()
+                .skip(1)
+                .map(|l| l.strip_prefix(JSON_SEQ_RS as char).unwrap().to_owned())
+                .collect();
+            assert_json_events_equal(orig, &decoded);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 6. Quota pruning invariants: in-flight traces are never deleted, deleted traces
+    /// are strictly the oldest finished ones, zero orphaned chunks remain, and all
+    /// surviving traces decode losslessly.
+    #[test]
+    fn quota_pruning_preserves_inflight_and_deletes_oldest_only(
+        specs in prop::collection::vec((1u32..12, any::<bool>(), 1i64..1000), 2..12),
+        budget_bytes in 0u64..4000,
+    ) {
+        let dir = fresh_temp_dir("prop-prune");
+        let db_path = dir.join("prune.db");
+        let header = r#"{"file_schema":"urn:ietf:params:qlog:file:sequential","serialization_format":"JSON-SEQ","trace":{}}"#;
+        let mut store = SqliteStore::open(&db_path).unwrap();
+
+        let mut inserted = Vec::new();
+        let mut ts = 1_000_000i64;
+        for (i, (n_ev, finished, dt)) in specs.into_iter().enumerate() {
+            ts += dt;
+            let meta = TraceMeta {
+                cid: Some(format!("t{i}")),
+                ..Default::default()
+            };
+            let tid = store.create_trace(header, &meta, ts).unwrap();
+            let mut enc = ChunkEncoder::new();
+            let mut orig = Vec::new();
+            for j in 0..n_ev as u64 {
+                let ev = Event::with_time(
+                    j as f64,
+                    EventData::QuicTimerUpdated(TimerUpdated {
+                        path_id: Some(0),
+                        timer_type: Some(TimerType::Custom(Cow::Borrowed("pacing"))),
+                        timer_id: None,
+                        packet_number_space: None,
+                        event_type: TimerEventType::Set,
+                        delta: Some((i as f32) * 1.3 + (j as f32) * 0.17),
+                    }),
+                );
+                let s = serde_json::to_string(&ev).unwrap();
+                enc.push_json_line(&s).unwrap();
+                orig.push(s);
+            }
+            let chunk = enc.finish();
+            let comp = store.append_chunk(tid, 0, &chunk, 100 * n_ev as usize, Some(3)).unwrap();
+            if finished {
+                store.finish_trace(tid, ts + 10).unwrap();
+            }
+            inserted.push((tid, ts, finished, comp as u64, orig));
+        }
+
+        let _pruned = store.prune_to_max_bytes(budget_bytes).unwrap();
+        let remaining = store.list_traces(100).unwrap();
+        let rem_ids: std::collections::HashSet<i64> = remaining.iter().map(|t| t.id).collect();
+
+        // Invariant 1: no in-flight trace was deleted.
+        for (tid, _, finished, _, _) in &inserted {
+            if !finished {
+                assert!(rem_ids.contains(tid), "in-flight trace {tid} was pruned!");
+            }
+        }
+
+        // Invariant 2: every deleted finished trace is strictly older than every surviving finished trace.
+        let max_deleted_ts = inserted
+            .iter()
+            .filter(|(tid, _, finished, _, _)| *finished && !rem_ids.contains(tid))
+            .map(|(_, ts, _, _, _)| *ts)
+            .max();
+        let min_kept_finished_ts = inserted
+            .iter()
+            .filter(|(tid, _, finished, _, _)| *finished && rem_ids.contains(tid))
+            .map(|(_, ts, _, _, _)| *ts)
+            .min();
+        if let (Some(del_ts), Some(kept_ts)) = (max_deleted_ts, min_kept_finished_ts) {
+            assert!(del_ts <= kept_ts, "pruned newer trace ({del_ts}) before older ({kept_ts})");
+        }
+
+        // Invariant 3: if any finished traces survive, total compressed_bytes <= budget_bytes
+        // (or no finished traces could be deleted).
+        let surviving_finished: usize = remaining.iter().filter(|t| t.ended_ms.is_some()).count();
+        let total_comp: u64 = remaining.iter().map(|t| t.compressed_bytes as u64).sum();
+        if surviving_finished > 0 {
+            assert!(
+                total_comp <= budget_bytes,
+                "finished traces still exceed budget: total={total_comp} budget={budget_bytes}"
+            );
+        }
+
+        // Invariant 4: surviving traces all decode losslessly.
+        for (tid, _, _, _, orig) in &inserted {
+            if rem_ids.contains(tid) {
+                let mut out = Vec::new();
+                store.decode_trace_to_writer(*tid, &mut out, false).unwrap();
+                let text = String::from_utf8(out).unwrap();
+                let decoded: Vec<String> = text
+                    .lines()
+                    .skip(1)
+                    .map(|l| l.strip_prefix(JSON_SEQ_RS as char).unwrap().to_owned())
+                    .collect();
+                assert_json_events_equal(orig, &decoded);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 7. `TraceMeta` & header-injection round-trip with special characters and
+    /// pre-existing `custom_fields`.
+    #[test]
+    fn trace_meta_and_header_injection_roundtrip(
+        host in prop::option::of("[a-zA-Z0-9_.\"\\\\ \n🚀]{0,24}"),
+        flavor in prop::option::of("[a-z0-9\\-]{1,12}"),
+        role in prop::option::of("[a-z0-9\\-]{1,12}"),
+        iroh_ver in prop::option::of("[0-9.a-z\\-]{1,16}"),
+        iroh_rev in prop::option::of("[0-9a-f]{7,40}"),
+        noq_ver in prop::option::of("[0-9.a-z\\-]{1,16}"),
+        noq_rev in prop::option::of("[0-9a-f]{7,40}"),
+        extra in prop::collection::btree_map("[a-z_]{1,10}", "[^\x00]{0,24}", 0..5),
+        existing_val in "[a-zA-Z0-9_ ]{1,16}",
+    ) {
+        let meta = TraceMeta {
+            cid: Some("abc123".into()),
+            side: Some("client".into()),
+            host,
+            flavor,
+            role,
+            iroh_version: iroh_ver,
+            iroh_commit: iroh_rev,
+            noq_version: noq_ver,
+            noq_commit: noq_rev,
+            extra,
+        };
+
+        let base_header = serde_json::json!({
+            "file_schema": "urn:ietf:params:qlog:file:sequential",
+            "serialization_format": "JSON-SEQ",
+            "trace": {
+                "vantage_point": {"type": "client"},
+                "custom_fields": {
+                    "keep_me": existing_val,
+                }
+            }
+        })
+        .to_string();
+
+        let injected = inject_meta_into_header(&base_header, &meta).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&injected).unwrap();
+        assert_eq!(val["trace"]["custom_fields"]["keep_me"], existing_val);
+        let parsed_meta: TraceMeta =
+            serde_json::from_value(val["trace"]["custom_fields"]["qlog_hexane_meta"].clone())
+                .unwrap();
+        assert_eq!(parsed_meta, meta);
+
+        let dir = fresh_temp_dir("prop-meta");
+        let db_path = dir.join("meta.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let tid = store.create_trace(&base_header, &meta, now_unix_ms()).unwrap();
+        let listed = store.list_traces(5).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].meta, meta);
+
+        let mut out = Vec::new();
+        store.decode_trace_to_writer(tid, &mut out, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let hdr_line = text
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix(JSON_SEQ_RS as char)
+            .unwrap();
+        let dec_val: serde_json::Value = serde_json::from_str(hdr_line).unwrap();
+        assert_eq!(dec_val["trace"]["custom_fields"]["keep_me"], existing_val);
+        let dec_meta: TraceMeta =
+            serde_json::from_value(dec_val["trace"]["custom_fields"]["qlog_hexane_meta"].clone())
+                .unwrap();
+        assert_eq!(dec_meta, meta);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8. Backpressure recovery (`channel_capacity = 1`): forcing `try_send` drops
+    /// must never block or panic, and every event that DOES land in SQLite must still
+    /// be a valid, uncorrupted event from the input stream.
+    #[test]
+    fn backpressure_drops_recover_cleanly_without_corrupting_events(
+        events in prop::collection::vec(arb_event(), 20..120),
+    ) {
+        use std::io::Write as _;
+
+        let orig: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        let orig_set: Vec<serde_json::Value> = orig
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+
+        let header = r#"{"file_schema":"urn:ietf:params:qlog:file:sequential","serialization_format":"JSON-SEQ","trace":{"vantage_point":{"type":"client"}}}"#;
+        let dir = fresh_temp_dir("prop-bp");
+        let db_path = dir.join("bp.db");
+
+        let mut cfg = WriterConfig::new(&db_path);
+        cfg.channel_capacity = 1;
+        cfg.write_batch_bytes = 1024;
+        cfg.chunk_events = 8;
+        cfg.embed_meta_in_header = false;
+        cfg.zstd_level = Some(3);
+
+        {
+            let mut w = QlogHexaneWriter::spawn(cfg);
+            w.write_all(&[JSON_SEQ_RS]).unwrap();
+            w.write_all(header.as_bytes()).unwrap();
+            w.write_all(b"\n").unwrap();
+            w.flush().unwrap();
+            for j in &orig {
+                w.write_all(&[JSON_SEQ_RS]).unwrap();
+                w.write_all(j.as_bytes()).unwrap();
+                w.write_all(b"\n").unwrap();
+            }
+            w.flush().unwrap();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        let traces = store.list_traces(10).unwrap();
+        if let Some(t) = traces.first() {
+            let mut out = Vec::new();
+            store.decode_trace_to_writer(t.id, &mut out, false).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            for line in text.lines().skip(1) {
+                let s = line.strip_prefix(JSON_SEQ_RS as char).unwrap();
+                let v: serde_json::Value = serde_json::from_str(s).unwrap();
+                assert!(
+                    orig_set.contains(&v),
+                    "decoded corrupted/glued event under backpressure: {s}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

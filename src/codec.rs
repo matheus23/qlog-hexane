@@ -21,7 +21,7 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use anyhow::{Context, Result, bail};
-use hexane::{DeltaDecoder, DeltaEncoder, Encoder};
+use hexane::{ColumnEncoding, ColumnValueRef, DeltaDecoder, DeltaEncoder, Encoder, Leb128};
 use qlog::events::{
     Event, EventData, RawInfo,
     quic::{
@@ -1581,27 +1581,47 @@ fn next_or_default<T, I: Iterator<Item = T>>(iter: &mut Option<I>, default: T) -
     }
 }
 
-fn opt_rle_dec<'a, T: hexane::RleValue>(bytes: &'a [u8]) -> Option<hexane::Decoder<'a, T>> {
+fn rle_dec<'a, T: ColumnValueRef>(bytes: &'a [u8]) -> Result<hexane::Decoder<'a, T>> {
+    <T::Encoding<Leb128> as ColumnEncoding>::validate_encoding(bytes)
+        .map_err(|e| anyhow::anyhow!("corrupt column: {e}"))?;
+    Ok(hexane::decoder::<T>(bytes))
+}
+
+fn opt_rle_dec<'a, T: ColumnValueRef>(
+    bytes: &'a [u8],
+) -> Result<Option<hexane::Decoder<'a, T>>> {
     if bytes.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(hexane::decoder::<T>(bytes))
+        Ok(Some(rle_dec::<T>(bytes)?))
     }
 }
 
-fn opt_bool_dec(bytes: &[u8]) -> Option<hexane::Decoder<'_, bool>> {
-    if bytes.is_empty() {
-        None
-    } else {
-        Some(hexane::decoder::<bool>(bytes))
-    }
+fn bool_dec(bytes: &[u8]) -> Result<hexane::Decoder<'_, bool>> {
+    rle_dec::<bool>(bytes)
 }
 
-fn opt_delta_dec<T: hexane::DeltaValue>(bytes: &[u8]) -> Option<DeltaDecoder<'_, T>> {
+fn opt_bool_dec(bytes: &[u8]) -> Result<Option<hexane::Decoder<'_, bool>>> {
+    opt_rle_dec::<bool>(bytes)
+}
+
+fn delta_dec<T: hexane::DeltaValue>(bytes: &[u8]) -> Result<DeltaDecoder<'_, T>>
+where
+    T::Inner: ColumnValueRef,
+{
+    <<T::Inner as ColumnValueRef>::Encoding<Leb128> as ColumnEncoding>::validate_encoding(bytes)
+        .map_err(|e| anyhow::anyhow!("corrupt delta column: {e}"))?;
+    Ok(DeltaDecoder::<T>::new(bytes))
+}
+
+fn opt_delta_dec<T: hexane::DeltaValue>(bytes: &[u8]) -> Result<Option<DeltaDecoder<'_, T>>>
+where
+    T::Inner: ColumnValueRef,
+{
     if bytes.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(DeltaDecoder::<T>::new(bytes))
+        Ok(Some(delta_dec::<T>(bytes)?))
     }
 }
 
@@ -1631,23 +1651,23 @@ struct PacketColDec<'a> {
 }
 
 impl<'a> PacketColDec<'a> {
-    fn new(c: &'a PacketCols) -> Self {
-        Self {
+    fn new(c: &'a PacketCols) -> Result<Self> {
+        Ok(Self {
             prev_pn_by_path: HashMap::new(),
-            packet_type: hexane::decoder::<u64>(&c.packet_type),
-            pn_delta: hexane::decoder::<Option<i64>>(&c.pn_delta),
-            path_id: opt_rle_dec::<Option<u64>>(&c.path_id),
-            header_length: opt_rle_dec::<Option<u64>>(&c.header_length),
-            scid_id: opt_rle_dec::<Option<u64>>(&c.scid_id),
-            dcid_id: opt_rle_dec::<Option<u64>>(&c.dcid_id),
-            tuple_matches_path: opt_bool_dec(&c.tuple_matches_path),
-            tuple_override: opt_rle_dec::<Option<String>>(&c.tuple_override),
-            raw_present: opt_bool_dec(&c.raw_present),
-            raw_length: opt_rle_dec::<Option<u64>>(&c.raw_length),
-            raw_payload_length: opt_rle_dec::<Option<u64>>(&c.raw_payload_length),
-            is_mtu_probe: opt_rle_dec::<u64>(&c.is_mtu_probe),
-            frame_count: hexane::decoder::<Option<u64>>(&c.frame_count),
-        }
+            packet_type: rle_dec::<u64>(&c.packet_type)?,
+            pn_delta: rle_dec::<Option<i64>>(&c.pn_delta)?,
+            path_id: opt_rle_dec::<Option<u64>>(&c.path_id)?,
+            header_length: opt_rle_dec::<Option<u64>>(&c.header_length)?,
+            scid_id: opt_rle_dec::<Option<u64>>(&c.scid_id)?,
+            dcid_id: opt_rle_dec::<Option<u64>>(&c.dcid_id)?,
+            tuple_matches_path: opt_bool_dec(&c.tuple_matches_path)?,
+            tuple_override: opt_rle_dec::<Option<String>>(&c.tuple_override)?,
+            raw_present: opt_bool_dec(&c.raw_present)?,
+            raw_length: opt_rle_dec::<Option<u64>>(&c.raw_length)?,
+            raw_payload_length: opt_rle_dec::<Option<u64>>(&c.raw_payload_length)?,
+            is_mtu_probe: opt_rle_dec::<u64>(&c.is_mtu_probe)?,
+            frame_count: rle_dec::<Option<u64>>(&c.frame_count)?,
+        })
     }
 
     fn next_parts(
@@ -1661,9 +1681,10 @@ impl<'a> PacketColDec<'a> {
             None => None,
             Some(delta) => {
                 let prev = self.prev_pn_by_path.entry(path_id).or_insert(0);
-                let cur = *prev + delta;
+                let cur = prev.checked_add(delta).context("pn_delta overflow")?;
+                let cur_u = u64::try_from(cur).context("negative decoded pn")?;
                 *prev = cur;
-                Some(cur as u64)
+                Some(cur_u)
             }
         };
         let length = next_or_default(&mut self.header_length, None).map(|v| v as u16);
@@ -1703,7 +1724,7 @@ impl<'a> PacketColDec<'a> {
         let frames = match self.frame_count.next().context("missing frame_count")? {
             None => None,
             Some(n) => {
-                let mut v = Vec::with_capacity(n as usize);
+                let mut v = Vec::with_capacity((n as usize).min(1024));
                 for _ in 0..n {
                     v.push(frames_dec.next_frame()?);
                 }
@@ -1774,48 +1795,48 @@ struct FrameColDec<'a> {
 }
 
 impl<'a> FrameColDec<'a> {
-    fn new(c: &'a FrameCols) -> Self {
-        Self {
+    fn new(c: &'a FrameCols) -> Result<Self> {
+        Ok(Self {
             expected_stream_offset: HashMap::new(),
-            kind: hexane::decoder::<u64>(&c.kind),
-            stream_id: hexane::decoder::<u64>(&c.stream_id),
-            stream_offset_gap: hexane::decoder::<Option<i64>>(&c.stream_offset_gap),
-            stream_fin: opt_rle_dec::<u64>(&c.stream_fin),
-            stream_raw_present: opt_bool_dec(&c.stream_raw_present),
-            stream_raw_len: opt_rle_dec::<Option<u64>>(&c.stream_raw_len),
-            stream_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.stream_raw_payload_len),
-            ack_path_id: hexane::decoder::<u64>(&c.ack_path_id),
-            ack_delay_bits: opt_delta_dec::<Option<u32>>(&c.ack_delay_bits),
-            ack_ect0: opt_delta_dec::<Option<u64>>(&c.ack_ect0),
-            ack_ect1: opt_delta_dec::<Option<u64>>(&c.ack_ect1),
-            ack_ce: opt_delta_dec::<Option<u64>>(&c.ack_ce),
-            ack_has_ranges: hexane::decoder::<bool>(&c.ack_has_ranges),
-            ack_range_count: hexane::decoder::<u64>(&c.ack_range_count),
-            ack_range_start: DeltaDecoder::<u64>::new(&c.ack_range_start),
-            ack_range_len: hexane::decoder::<u64>(&c.ack_range_len),
-            padding_raw_present: opt_bool_dec(&c.padding_raw_present),
-            padding_raw_len: opt_rle_dec::<Option<u64>>(&c.padding_raw_len),
-            padding_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.padding_raw_payload_len),
-            max_data_val: DeltaDecoder::<u64>::new(&c.max_data_val),
-            max_stream_id: hexane::decoder::<u64>(&c.max_stream_id),
-            max_stream_val: DeltaDecoder::<u64>::new(&c.max_stream_val),
-            crypto_offset: DeltaDecoder::<u64>::new(&c.crypto_offset),
-            crypto_raw_present: opt_bool_dec(&c.crypto_raw_present),
-            crypto_raw_len: opt_rle_dec::<Option<u64>>(&c.crypto_raw_len),
-            crypto_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.crypto_raw_payload_len),
-            dgram_raw_present: opt_bool_dec(&c.dgram_raw_present),
-            dgram_raw_len: opt_rle_dec::<Option<u64>>(&c.dgram_raw_len),
-            dgram_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.dgram_raw_payload_len),
-            path_challenge_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.path_challenge_bytes),
-            path_response_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.path_response_bytes),
-            ncid_path_id: hexane::decoder::<u64>(&c.ncid_path_id),
-            ncid_seq: hexane::decoder::<u64>(&c.ncid_seq),
-            ncid_retire_prior_to: hexane::decoder::<u64>(&c.ncid_retire_prior_to),
-            ncid_cid_len: opt_rle_dec::<Option<u64>>(&c.ncid_cid_len),
-            ncid_cid_bytes: hexane::decoder::<Vec<u8>>(&c.ncid_cid_bytes),
-            ncid_reset_token_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.ncid_reset_token_bytes),
-            fallback_json: hexane::decoder::<String>(&c.fallback_json),
-        }
+            kind: rle_dec::<u64>(&c.kind)?,
+            stream_id: rle_dec::<u64>(&c.stream_id)?,
+            stream_offset_gap: rle_dec::<Option<i64>>(&c.stream_offset_gap)?,
+            stream_fin: opt_rle_dec::<u64>(&c.stream_fin)?,
+            stream_raw_present: opt_bool_dec(&c.stream_raw_present)?,
+            stream_raw_len: opt_rle_dec::<Option<u64>>(&c.stream_raw_len)?,
+            stream_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.stream_raw_payload_len)?,
+            ack_path_id: rle_dec::<u64>(&c.ack_path_id)?,
+            ack_delay_bits: opt_delta_dec::<Option<u32>>(&c.ack_delay_bits)?,
+            ack_ect0: opt_delta_dec::<Option<u64>>(&c.ack_ect0)?,
+            ack_ect1: opt_delta_dec::<Option<u64>>(&c.ack_ect1)?,
+            ack_ce: opt_delta_dec::<Option<u64>>(&c.ack_ce)?,
+            ack_has_ranges: bool_dec(&c.ack_has_ranges)?,
+            ack_range_count: rle_dec::<u64>(&c.ack_range_count)?,
+            ack_range_start: delta_dec::<u64>(&c.ack_range_start)?,
+            ack_range_len: rle_dec::<u64>(&c.ack_range_len)?,
+            padding_raw_present: opt_bool_dec(&c.padding_raw_present)?,
+            padding_raw_len: opt_rle_dec::<Option<u64>>(&c.padding_raw_len)?,
+            padding_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.padding_raw_payload_len)?,
+            max_data_val: delta_dec::<u64>(&c.max_data_val)?,
+            max_stream_id: rle_dec::<u64>(&c.max_stream_id)?,
+            max_stream_val: delta_dec::<u64>(&c.max_stream_val)?,
+            crypto_offset: delta_dec::<u64>(&c.crypto_offset)?,
+            crypto_raw_present: opt_bool_dec(&c.crypto_raw_present)?,
+            crypto_raw_len: opt_rle_dec::<Option<u64>>(&c.crypto_raw_len)?,
+            crypto_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.crypto_raw_payload_len)?,
+            dgram_raw_present: opt_bool_dec(&c.dgram_raw_present)?,
+            dgram_raw_len: opt_rle_dec::<Option<u64>>(&c.dgram_raw_len)?,
+            dgram_raw_payload_len: opt_rle_dec::<Option<u64>>(&c.dgram_raw_payload_len)?,
+            path_challenge_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.path_challenge_bytes)?,
+            path_response_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.path_response_bytes)?,
+            ncid_path_id: rle_dec::<u64>(&c.ncid_path_id)?,
+            ncid_seq: rle_dec::<u64>(&c.ncid_seq)?,
+            ncid_retire_prior_to: rle_dec::<u64>(&c.ncid_retire_prior_to)?,
+            ncid_cid_len: opt_rle_dec::<Option<u64>>(&c.ncid_cid_len)?,
+            ncid_cid_bytes: rle_dec::<Vec<u8>>(&c.ncid_cid_bytes)?,
+            ncid_reset_token_bytes: opt_rle_dec::<Option<Vec<u8>>>(&c.ncid_reset_token_bytes)?,
+            fallback_json: rle_dec::<String>(&c.fallback_json)?,
+        })
     }
 
     fn next_ack_ranges(&mut self) -> Result<Option<Vec<AckRange>>> {
@@ -1826,15 +1847,16 @@ impl<'a> FrameColDec<'a> {
         let n = self
             .ack_range_count
             .next()
-            .context("missing ack_range_count")? as usize;
-        let mut ranges = Vec::with_capacity(n);
+            .context("missing ack_range_count")?;
+        let mut ranges = Vec::with_capacity((n as usize).min(1024));
         for _ in 0..n {
             let start = self
                 .ack_range_start
                 .next()
                 .context("missing ack_range_start")?;
             let len = self.ack_range_len.next().context("missing ack_range_len")?;
-            ranges.push(AckRange::new(start, start + len));
+            let end = start.checked_add(len).context("ack_range overflow")?;
+            ranges.push(AckRange::new(start, end));
         }
         Ok(Some(ranges))
     }
@@ -1861,10 +1883,11 @@ impl<'a> FrameColDec<'a> {
                     None => None,
                     Some(gap) => {
                         let expected = self.expected_stream_offset.entry(stream_id).or_insert(0);
-                        let off_i = *expected + gap;
-                        let advance = rpl.or(rl).unwrap_or(0) as i64;
+                        let off_i = expected.checked_add(gap).context("stream_offset overflow")?;
+                        let off_u = u64::try_from(off_i).context("negative stream_offset")?;
+                        let advance = i64::try_from(rpl.or(rl).unwrap_or(0)).unwrap_or(i64::MAX);
                         *expected = off_i.saturating_add(advance);
-                        Some(off_i as u64)
+                        Some(off_u)
                     }
                 };
                 Ok(QuicFrame::Stream {
@@ -2015,41 +2038,41 @@ impl<'a> FrameColDec<'a> {
 /// Decodes an [`EncodedChunk`] back into raw qlog JSON event strings (one per event,
 /// without `0x1e` prefix or trailing `\n`).
 pub fn decode_chunk_to_json_lines(chunk: &EncodedChunk) -> Result<Vec<String>> {
-    let mut time_us = DeltaDecoder::<i64>::new(&chunk.time_us);
-    let mut time_exact_bits = opt_rle_dec::<Option<u64>>(&chunk.time_exact_bits);
-    let mut event_tag = hexane::decoder::<u64>(&chunk.event_tag);
+    let mut time_us = delta_dec::<i64>(&chunk.time_us)?;
+    let mut time_exact_bits = opt_rle_dec::<Option<u64>>(&chunk.time_exact_bits)?;
+    let mut event_tag = rle_dec::<u64>(&chunk.event_tag)?;
 
-    let mut sent = PacketColDec::new(&chunk.sent);
-    let mut recv = PacketColDec::new(&chunk.recv);
-    let mut frames = FrameColDec::new(&chunk.frames);
+    let mut sent = PacketColDec::new(&chunk.sent)?;
+    let mut recv = PacketColDec::new(&chunk.recv)?;
+    let mut frames = FrameColDec::new(&chunk.frames)?;
 
-    let mut m_tuple = opt_rle_dec::<Option<String>>(&chunk.metrics.tuple_id);
-    let mut m_path_id = opt_rle_dec::<Option<u64>>(&chunk.metrics.path_id);
-    let mut m_min_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.min_rtt_bits);
-    let mut m_smoothed_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.smoothed_rtt_bits);
-    let mut m_latest_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.latest_rtt_bits);
-    let mut m_rtt_var = opt_delta_dec::<Option<u32>>(&chunk.metrics.rtt_variance_bits);
-    let mut m_pto = opt_rle_dec::<Option<u64>>(&chunk.metrics.pto_count);
-    let mut m_cwnd = opt_delta_dec::<Option<u64>>(&chunk.metrics.congestion_window);
-    let mut m_bif = opt_delta_dec::<Option<u64>>(&chunk.metrics.bytes_in_flight);
-    let mut m_ssthresh = opt_rle_dec::<Option<u64>>(&chunk.metrics.ssthresh);
-    let mut m_pif = opt_delta_dec::<Option<u64>>(&chunk.metrics.packets_in_flight);
-    let mut m_pacing = opt_delta_dec::<Option<u64>>(&chunk.metrics.pacing_rate);
+    let mut m_tuple = opt_rle_dec::<Option<String>>(&chunk.metrics.tuple_id)?;
+    let mut m_path_id = opt_rle_dec::<Option<u64>>(&chunk.metrics.path_id)?;
+    let mut m_min_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.min_rtt_bits)?;
+    let mut m_smoothed_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.smoothed_rtt_bits)?;
+    let mut m_latest_rtt = opt_delta_dec::<Option<u32>>(&chunk.metrics.latest_rtt_bits)?;
+    let mut m_rtt_var = opt_delta_dec::<Option<u32>>(&chunk.metrics.rtt_variance_bits)?;
+    let mut m_pto = opt_rle_dec::<Option<u64>>(&chunk.metrics.pto_count)?;
+    let mut m_cwnd = opt_delta_dec::<Option<u64>>(&chunk.metrics.congestion_window)?;
+    let mut m_bif = opt_delta_dec::<Option<u64>>(&chunk.metrics.bytes_in_flight)?;
+    let mut m_ssthresh = opt_rle_dec::<Option<u64>>(&chunk.metrics.ssthresh)?;
+    let mut m_pif = opt_delta_dec::<Option<u64>>(&chunk.metrics.packets_in_flight)?;
+    let mut m_pacing = opt_delta_dec::<Option<u64>>(&chunk.metrics.pacing_rate)?;
 
-    let mut t_path_id = hexane::decoder::<u64>(&chunk.timers.path_id);
-    let mut t_delta_xor = opt_rle_dec::<u32>(&chunk.timers.delta_xor);
-    let mut t_tuple = hexane::decoder::<String>(&chunk.timers.tuple_id);
+    let mut t_path_id = rle_dec::<u64>(&chunk.timers.path_id)?;
+    let mut t_delta_xor = opt_rle_dec::<u32>(&chunk.timers.delta_xor)?;
+    let mut t_tuple = rle_dec::<String>(&chunk.timers.tuple_id)?;
     let mut t_prev_delta: HashMap<Option<&str>, u32> = HashMap::new();
 
-    let mut l_tuple = opt_rle_dec::<Option<String>>(&chunk.lost.tuple_id);
-    let mut l_pt = hexane::decoder::<u64>(&chunk.lost.packet_type);
-    let mut l_pn = DeltaDecoder::<Option<u64>>::new(&chunk.lost.pn);
-    let mut l_len = opt_rle_dec::<Option<u64>>(&chunk.lost.length);
-    let mut l_trig = opt_rle_dec::<Option<u64>>(&chunk.lost.trigger);
+    let mut l_tuple = opt_rle_dec::<Option<String>>(&chunk.lost.tuple_id)?;
+    let mut l_pt = rle_dec::<u64>(&chunk.lost.packet_type)?;
+    let mut l_pn = delta_dec::<Option<u64>>(&chunk.lost.pn)?;
+    let mut l_len = opt_rle_dec::<Option<u64>>(&chunk.lost.length)?;
+    let mut l_trig = opt_rle_dec::<Option<u64>>(&chunk.lost.trigger)?;
 
-    let mut fallback = hexane::decoder::<String>(&chunk.fallback_raw_json);
+    let mut fallback = rle_dec::<String>(&chunk.fallback_raw_json)?;
 
-    let mut out = Vec::with_capacity(chunk.event_count as usize);
+    let mut out = Vec::with_capacity((chunk.event_count as usize).min(65_536));
 
     for _ in 0..chunk.event_count {
         let us = time_us.next().context("missing time_us")?;

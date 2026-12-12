@@ -122,12 +122,29 @@ impl SqliteStore {
         let conn = Connection::open(&path)
             .with_context(|| format!("open sqlite db at {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
+
+        // Concurrent opens of a fresh DB can briefly hit SQLITE_BUSY during WAL
+        // mode transition / schema creation even with busy_timeout set.
+        let init_sql = format!(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        conn.execute_batch(SCHEMA_SQL)?;
+             PRAGMA foreign_keys = ON;
+             {SCHEMA_SQL}"
+        );
+        for attempt in 0..25u32 {
+            match conn.execute_batch(&init_sql) {
+                Ok(()) => break,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && attempt < 24 =>
+                {
+                    std::thread::sleep(Duration::from_millis(10 + u64::from(attempt) * 10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(Self { conn, path })
     }
 
