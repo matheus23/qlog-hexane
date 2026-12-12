@@ -318,13 +318,16 @@ fn main() -> Result<()> {
             let mut chunks_hex_zstd = 0usize;
             let mut decoded_events: Vec<String> = Vec::new();
             let mut chunk_count = 0usize;
-            let mut col_totals: std::collections::BTreeMap<&'static str, usize> =
+            let mut col_totals: std::collections::BTreeMap<&'static str, (usize, usize)> =
                 std::collections::BTreeMap::new();
 
             let mut finish_one = |enc: ChunkEncoder| -> Result<()> {
                 let chunk = enc.finish();
-                for (name, sz) in chunk.column_sizes() {
-                    *col_totals.entry(name).or_default() += sz;
+                for (name, bytes) in chunk.column_slices() {
+                    let z = zstd::bulk::compress(bytes, zstd_level)?.len();
+                    let entry = col_totals.entry(name).or_default();
+                    entry.0 += bytes.len();
+                    entry.1 += z;
                 }
                 let (_, b_hex) = serialize_chunk(&chunk, None)?;
                 let (codec_z, b_zstd) = serialize_chunk(&chunk, Some(zstd_level))?;
@@ -394,14 +397,15 @@ fn main() -> Result<()> {
             );
             if breakdown {
                 let mut cols: Vec<_> = col_totals.into_iter().collect();
-                cols.sort_by_key(|a| std::cmp::Reverse(a.1));
-                println!("  --- top hexane columns (pre-zstd) ---");
-                for (name, sz) in cols.into_iter().take(20) {
+                cols.sort_by_key(|a| std::cmp::Reverse(a.1.1));
+                println!("  --- top columns (sorted by post-zstd bytes) ---");
+                for (name, (raw_c, z_c)) in cols.into_iter().take(20) {
                     println!(
-                        "    {:<30} {:>9} B  ({:>5.1}%)",
+                        "    {:<30} raw={:>7} B   zstd={:>6} B  ({:>5.1}%)",
                         name,
-                        sz,
-                        (sz as f64 * 100.0) / chunks_hex_only.max(1) as f64
+                        raw_c,
+                        z_c,
+                        (z_c as f64 * 100.0) / chunks_hex_zstd.max(1) as f64
                     );
                 }
             }

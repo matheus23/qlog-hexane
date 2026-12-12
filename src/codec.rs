@@ -469,71 +469,79 @@ pub struct EncodedChunk {
 }
 
 impl EncodedChunk {
-    /// Returns `(column_name, hexane_bytes)` for every non-empty column in the chunk,
-    /// useful for profiling where bytes go.
-    pub fn column_sizes(&self) -> Vec<(&'static str, usize)> {
-        let mut v = vec![
-            ("time_us", self.time_us.len()),
-            ("time_exact_bits", self.time_exact_bits.len()),
-            ("event_tag", self.event_tag.len()),
-            ("sent.packet_type", self.sent.packet_type.len()),
-            ("sent.pn_delta", self.sent.pn_delta.len()),
-            ("sent.path_id", self.sent.path_id.len()),
-            ("sent.header_length", self.sent.header_length.len()),
-            ("sent.scid_id", self.sent.scid_id.len()),
-            ("sent.dcid_id", self.sent.dcid_id.len()),
-            ("sent.tuple_matches_path", self.sent.tuple_matches_path.len()),
-            ("sent.tuple_override", self.sent.tuple_override.len()),
-            ("sent.raw_length", self.sent.raw_length.len()),
-            ("sent.frame_count", self.sent.frame_count.len()),
-            ("recv.packet_type", self.recv.packet_type.len()),
-            ("recv.pn_delta", self.recv.pn_delta.len()),
-            ("recv.path_id", self.recv.path_id.len()),
-            ("recv.header_length", self.recv.header_length.len()),
-            ("recv.scid_id", self.recv.scid_id.len()),
-            ("recv.dcid_id", self.recv.dcid_id.len()),
-            ("recv.tuple_matches_path", self.recv.tuple_matches_path.len()),
-            ("recv.tuple_override", self.recv.tuple_override.len()),
-            ("recv.raw_length", self.recv.raw_length.len()),
-            ("recv.frame_count", self.recv.frame_count.len()),
-            ("frames.kind", self.frames.kind.len()),
-            ("frames.stream_id", self.frames.stream_id.len()),
-            ("frames.stream_offset_gap", self.frames.stream_offset_gap.len()),
-            ("frames.stream_fin", self.frames.stream_fin.len()),
-            ("frames.stream_raw_len", self.frames.stream_raw_len.len()),
-            ("frames.ack_path_id", self.frames.ack_path_id.len()),
-            ("frames.ack_delay_bits", self.frames.ack_delay_bits.len()),
-            ("frames.ack_ect0", self.frames.ack_ect0.len()),
-            ("frames.ack_ect1", self.frames.ack_ect1.len()),
-            ("frames.ack_ce", self.frames.ack_ce.len()),
-            ("frames.ack_range_start", self.frames.ack_range_start.len()),
-            ("frames.ack_range_len", self.frames.ack_range_len.len()),
-            ("frames.padding_raw_len", self.frames.padding_raw_len.len()),
-            ("frames.max_data_val", self.frames.max_data_val.len()),
-            ("frames.max_stream_val", self.frames.max_stream_val.len()),
-            ("frames.path_challenge_bytes", self.frames.path_challenge_bytes.len()),
-            ("frames.path_response_bytes", self.frames.path_response_bytes.len()),
-            ("frames.ncid_cid_bytes", self.frames.ncid_cid_bytes.len()),
-            ("frames.ncid_reset_token_bytes", self.frames.ncid_reset_token_bytes.len()),
-            ("frames.fallback_json", self.frames.fallback_json.len()),
-            ("metrics.path_id", self.metrics.path_id.len()),
-            ("metrics.min_rtt_bits", self.metrics.min_rtt_bits.len()),
-            ("metrics.smoothed_rtt_bits", self.metrics.smoothed_rtt_bits.len()),
-            ("metrics.latest_rtt_bits", self.metrics.latest_rtt_bits.len()),
-            ("metrics.rtt_variance_bits", self.metrics.rtt_variance_bits.len()),
-            ("metrics.cwnd", self.metrics.congestion_window.len()),
-            ("metrics.bytes_in_flight", self.metrics.bytes_in_flight.len()),
-            ("metrics.ssthresh", self.metrics.ssthresh.len()),
-            ("metrics.packets_in_flight", self.metrics.packets_in_flight.len()),
-            ("metrics.pacing_rate", self.metrics.pacing_rate.len()),
-            ("timers.path_id", self.timers.path_id.len()),
-            ("timers.delta_xor", self.timers.delta_xor.len()),
-            ("timers.tuple_id", self.timers.tuple_id.len()),
-            ("lost.pn", self.lost.pn.len()),
-            ("fallback_raw_json", self.fallback_raw_json.len()),
+    /// Returns `(column_name, bytes_slice)` for every non-empty column in the chunk,
+    /// useful for profiling both pre-zstd and post-zstd byte contributions.
+    pub fn column_slices(&self) -> Vec<(&'static str, &[u8])> {
+        let mut v: Vec<(&'static str, &[u8])> = vec![
+            ("time_us", &self.time_us),
+            ("time_exact_bits", &self.time_exact_bits),
+            ("event_tag", &self.event_tag),
+            ("sent.packet_type", &self.sent.packet_type),
+            ("sent.pn_delta", &self.sent.pn_delta),
+            ("sent.path_id", &self.sent.path_id),
+            ("sent.header_length", &self.sent.header_length),
+            ("sent.scid_id", &self.sent.scid_id),
+            ("sent.dcid_id", &self.sent.dcid_id),
+            ("sent.tuple_matches_path", &self.sent.tuple_matches_path),
+            ("sent.tuple_override", &self.sent.tuple_override),
+            ("sent.raw_length", &self.sent.raw_length),
+            ("sent.frame_count", &self.sent.frame_count),
+            ("recv.packet_type", &self.recv.packet_type),
+            ("recv.pn_delta", &self.recv.pn_delta),
+            ("recv.path_id", &self.recv.path_id),
+            ("recv.header_length", &self.recv.header_length),
+            ("recv.scid_id", &self.recv.scid_id),
+            ("recv.dcid_id", &self.recv.dcid_id),
+            ("recv.tuple_matches_path", &self.recv.tuple_matches_path),
+            ("recv.tuple_override", &self.recv.tuple_override),
+            ("recv.raw_length", &self.recv.raw_length),
+            ("recv.frame_count", &self.recv.frame_count),
+            ("frames.kind", &self.frames.kind),
+            ("frames.stream_id", &self.frames.stream_id),
+            ("frames.stream_offset_gap", &self.frames.stream_offset_gap),
+            ("frames.stream_fin", &self.frames.stream_fin),
+            ("frames.stream_raw_len", &self.frames.stream_raw_len),
+            ("frames.ack_path_id", &self.frames.ack_path_id),
+            ("frames.ack_delay_bits", &self.frames.ack_delay_bits),
+            ("frames.ack_ect0", &self.frames.ack_ect0),
+            ("frames.ack_ect1", &self.frames.ack_ect1),
+            ("frames.ack_ce", &self.frames.ack_ce),
+            ("frames.ack_range_start", &self.frames.ack_range_start),
+            ("frames.ack_range_len", &self.frames.ack_range_len),
+            ("frames.padding_raw_len", &self.frames.padding_raw_len),
+            ("frames.max_data_val", &self.frames.max_data_val),
+            ("frames.max_stream_val", &self.frames.max_stream_val),
+            ("frames.path_challenge_bytes", &self.frames.path_challenge_bytes),
+            ("frames.path_response_bytes", &self.frames.path_response_bytes),
+            ("frames.ncid_cid_bytes", &self.frames.ncid_cid_bytes),
+            ("frames.ncid_reset_token_bytes", &self.frames.ncid_reset_token_bytes),
+            ("frames.fallback_json", &self.frames.fallback_json),
+            ("metrics.path_id", &self.metrics.path_id),
+            ("metrics.min_rtt_bits", &self.metrics.min_rtt_bits),
+            ("metrics.smoothed_rtt_bits", &self.metrics.smoothed_rtt_bits),
+            ("metrics.latest_rtt_bits", &self.metrics.latest_rtt_bits),
+            ("metrics.rtt_variance_bits", &self.metrics.rtt_variance_bits),
+            ("metrics.cwnd", &self.metrics.congestion_window),
+            ("metrics.bytes_in_flight", &self.metrics.bytes_in_flight),
+            ("metrics.ssthresh", &self.metrics.ssthresh),
+            ("metrics.packets_in_flight", &self.metrics.packets_in_flight),
+            ("metrics.pacing_rate", &self.metrics.pacing_rate),
+            ("timers.path_id", &self.timers.path_id),
+            ("timers.delta_xor", &self.timers.delta_xor),
+            ("timers.tuple_id", &self.timers.tuple_id),
+            ("lost.pn", &self.lost.pn),
+            ("fallback_raw_json", &self.fallback_raw_json),
         ];
-        v.retain(|(_, sz)| *sz > 0);
+        v.retain(|(_, b)| !b.is_empty());
         v
+    }
+
+    /// Returns `(column_name, hexane_bytes)` for every non-empty column in the chunk.
+    pub fn column_sizes(&self) -> Vec<(&'static str, usize)> {
+        self.column_slices()
+            .into_iter()
+            .map(|(k, b)| (k, b.len()))
+            .collect()
     }
 }
 
@@ -592,9 +600,10 @@ impl PacketColEnc {
 
         let matches_default_tuple = match (header.path_id, tuple) {
             (Some(pid), Some(t)) => {
-                t.strip_prefix('p')
-                    .and_then(|rest| rest.parse::<u64>().ok())
-                    == Some(pid)
+                // Exact canonical match only (rejects leading-zero strings like "p00").
+                t.strip_prefix('p').is_some_and(|rest| {
+                    (rest == "0" || !rest.starts_with('0')) && rest.parse::<u64>() == Ok(pid)
+                })
             }
             _ => false,
         };
@@ -813,7 +822,7 @@ impl FrameColEnc {
                 && fits_i64(*ce)
                 && acked_ranges
                     .as_deref()
-                    .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64)) =>
+                    .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64 && r.end >= r.start)) =>
             {
                 self.kind.append(FrameKind::Ack as u64);
                 self.ack_delay_bits.append(ack_delay.map(f32::to_bits));
@@ -835,7 +844,7 @@ impl FrameColEnc {
                 && fits_i64(*ce)
                 && acked_ranges
                     .as_deref()
-                    .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64)) =>
+                    .is_none_or(|rs| rs.iter().all(|r| r.start <= i64::MAX as u64 && r.end >= r.start)) =>
             {
                 self.kind.append(FrameKind::PathAck as u64);
                 self.ack_path_id.append(*path_id);
